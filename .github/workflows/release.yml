@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    needs: test
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Verify tag and package versions
+        shell: pwsh
+        env:
+          RELEASE_REF: ${{ github.ref }}
+        run: |
+          @'
+          import json
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          ref = os.environ['RELEASE_REF']
+          match = re.fullmatch(r'refs/tags/v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)', ref)
+          if not match:
+              raise SystemExit('Select a stable version tag such as v0.1.0.')
+          version = '.'.join(match.groups())
+          for manifest in ('core/Cargo.toml', 'cli/Cargo.toml', 'src-tauri/Cargo.toml'):
+              with open(manifest, 'rb') as source:
+                  actual = tomllib.load(source)['package']['version']
+              if actual != version:
+                  raise SystemExit(f'{manifest}: expected {version}, found {actual}')
+          actual = json.loads(Path('src-tauri/tauri.conf.json').read_text(encoding='utf-8'))['version']
+          if actual != version:
+              raise SystemExit(f'tauri.conf.json: expected {version}, found {actual}')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as output:
+              output.write(f'RELEASE_VERSION={version}\n')
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Version verification failed.' }
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.94.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Tauri CLI
+        run: cargo +1.94.0 install tauri-cli --version '=2.10.1' --locked
+      - name: Build Windows x64 package
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+      - name: Validate assets and calculate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $installer = "target/release/bundle/nsis/rdp-quick_${env:RELEASE_VERSION}_x64-setup.exe"
+          $cli = 'target/release/rdp-quick-cli.exe'
+          $assets = @($installer, $cli)
+          foreach ($asset in $assets) {
+            if (-not (Test-Path -LiteralPath $asset -PathType Leaf) -or (Get-Item -LiteralPath $asset).Length -eq 0) {
+              throw "Missing or empty release asset: $asset"
+            }
+          }
+          New-Item -ItemType Directory -Path release-assets | Out-Null
+          Copy-Item -LiteralPath $assets -Destination release-assets
+          $checksums = foreach ($asset in $assets) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $asset).Hash.ToLowerInvariant()
+            "$hash  $([System.IO.Path]::GetFileName($asset))"
+          }
+          [System.IO.File]::WriteAllLines("$pwd/release-assets/SHA256SUMS.txt", [string[]]$checksums, [System.Text.UTF8Encoding]::new($false))
+      - uses: actions/upload-artifact@v6
+        with:
+          name: windows-x64-release
+          path: release-assets/*
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: windows-x64-release
+          path: release-assets
+      - name: Publish complete release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release view $env:RELEASE_TAG 2>$null
+          if ($LASTEXITCODE -eq 0) { throw 'A release already exists for this tag. Resolve it before retrying.' }
+          $assets = @(Get-ChildItem -LiteralPath release-assets -File | ForEach-Object { $_.FullName })
+          if ($assets.Count -ne 3) { throw 'Expected exactly three release assets.' }
+          gh release create $env:RELEASE_TAG @assets --verify-tag --draft --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw 'Draft release creation or asset upload failed.' }
+          gh release edit $env:RELEASE_TAG --draft=false
+          if ($LASTEXITCODE -ne 0) { throw 'Publishing the draft release failed.' }

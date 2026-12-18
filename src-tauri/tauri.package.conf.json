@@ -1,0 +1,14 @@
+{
+  "bundle": {
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine",
+        "installerHooks": "nsis/installer.nsh",
+        "languages": ["English", "SimpChinese"],
+        "displayLanguageSelector": true,
+        "startMenuFolder": "rdp-quick",
+        "installerIcon": "icons/icon.ico"
+      }
+    }
+  }
+}

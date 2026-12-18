@@ -1,0 +1,578 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>RDP快速连接</title>
+    <link rel="stylesheet" href="style.css" />
+    <script defer src="app.js"></script>
+  </head>
+  <body>
+    <svg
+      class="icon-sprite"
+      xmlns="http://www.w3.org/2000/svg"
+      aria-hidden="true"
+    >
+      <symbol id="icon-settings" viewBox="0 0 24 24">
+        <path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z" />
+        <path
+          d="M19.3 13.7a7.7 7.7 0 0 0 0-3.4l1.5-1.2-1.6-2.8-1.8.6a8 8 0 0 0-2.9-1.7L14.2 3h-3.3l-.4 2.2a8 8 0 0 0-2.9 1.7l-1.8-.6-1.6 2.8 1.5 1.2a7.7 7.7 0 0 0 0 3.4l-1.5 1.2 1.6 2.8 1.8-.6a8 8 0 0 0 2.9 1.7l.4 2.2h3.3l.4-2.2a8 8 0 0 0 2.9-1.7l1.8.6 1.6-2.8-1.5-1.2Z"
+        />
+      </symbol>
+      <symbol id="icon-code" viewBox="0 0 24 24">
+        <path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16" />
+      </symbol>
+      <symbol id="icon-tray" viewBox="0 0 24 24">
+        <path d="M4 14v5h16v-5M12 3v11m-4-4 4 4 4-4" />
+      </symbol>
+      <symbol id="icon-minimize" viewBox="0 0 24 24">
+        <path d="M5 12h14" />
+      </symbol>
+      <symbol id="icon-maximize" viewBox="0 0 24 24">
+        <rect x="5" y="5" width="14" height="14" rx="1" />
+      </symbol>
+      <symbol id="icon-close" viewBox="0 0 24 24">
+        <path d="M6 6l12 12M18 6 6 18" />
+      </symbol>
+      <symbol id="icon-plus" viewBox="0 0 24 24">
+        <path d="M12 5v14M5 12h14" />
+      </symbol>
+      <symbol id="icon-list" viewBox="0 0 24 24">
+        <path d="M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01" />
+      </symbol>
+      <symbol id="icon-grid" viewBox="0 0 24 24">
+        <rect x="4" y="4" width="6" height="6" rx="1" />
+        <rect x="14" y="4" width="6" height="6" rx="1" />
+        <rect x="4" y="14" width="6" height="6" rx="1" />
+        <rect x="14" y="14" width="6" height="6" rx="1" />
+      </symbol>
+      <symbol id="icon-edit" viewBox="0 0 24 24">
+        <path
+          d="m4 20 4-.8L19 8.2a2.1 2.1 0 0 0-3-3L5 16.2 4 20ZM14.5 6.7l2.8 2.8"
+        />
+      </symbol>
+      <symbol id="icon-delete" viewBox="0 0 24 24">
+        <path d="M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5" />
+      </symbol>
+      <symbol id="icon-connect" viewBox="0 0 24 24">
+        <rect x="3" y="4" width="18" height="13" rx="2" />
+        <line x1="12" y1="17" x2="12" y2="21" />
+        <line x1="8" y1="21" x2="16" y2="21" />
+        <line x1="8" y1="11" x2="16" y2="11" />
+      </symbol>
+      <symbol id="icon-fullscreen" viewBox="0 0 24 24">
+        <path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5" />
+      </symbol>
+      <symbol id="icon-detach" viewBox="0 0 24 24">
+        <rect x="3" y="7" width="14" height="14" rx="2" />
+        <line x1="12" y1="12" x2="21" y2="3" />
+        <polyline points="15 3 21 3 21 9" />
+      </symbol>
+      <symbol id="icon-refresh" viewBox="0 0 24 24">
+        <path
+          d="M20 7v5h-5M4 17v-5h5M5 9a7 7 0 0 1 12-3l3 6M19 15a7 7 0 0 1-12 3l-3-6"
+        />
+      </symbol>
+    </svg>
+    <header class="titlebar">
+      <div id="drag-area" class="brand" data-tauri-drag-region>
+        <span class="rdp-icon brand-icon" aria-hidden="true">RDP</span>
+        <span id="app-name">RDP快速连接</span>
+      </div>
+      <div class="title-actions">
+        <button
+          id="devtools"
+          class="title-button"
+          type="button"
+          title="开发者工具"
+          aria-label="开发者工具"
+          hidden
+        >
+          <svg class="icon" aria-hidden="true">
+            <use href="#icon-code" />
+          </svg></button
+        ><button
+          id="settings-open"
+          class="title-button"
+          type="button"
+          title="设置"
+          aria-label="设置"
+        >
+          <svg class="icon" aria-hidden="true">
+            <use href="#icon-settings" />
+          </svg></button
+        ><button
+          id="hide"
+          class="title-button"
+          type="button"
+          title="隐藏到托盘"
+          aria-label="隐藏到托盘"
+          disabled
+        >
+          <svg class="icon" aria-hidden="true">
+            <use href="#icon-tray" />
+          </svg></button
+        ><button
+          id="minimize"
+          class="window-button"
+          type="button"
+          title="最小化"
+          aria-label="最小化"
+        >
+          <svg class="icon" aria-hidden="true">
+            <use href="#icon-minimize" />
+          </svg></button
+        ><button
+          id="maximize"
+          class="window-button"
+          type="button"
+          title="最大化 / 还原"
+          aria-label="最大化或还原"
+        >
+          <svg class="icon" aria-hidden="true">
+            <use href="#icon-maximize" />
+          </svg></button
+        ><button
+          id="close"
+          class="window-button close-button"
+          type="button"
+          title="关闭"
+          aria-label="关闭"
+        >
+          <svg class="icon" aria-hidden="true"><use href="#icon-close" /></svg>
+        </button>
+      </div>
+    </header>
+    <div id="status" role="status" aria-live="polite" hidden></div>
+    <main id="connections-view">
+      <aside class="sidebar">
+        <div class="sidebar-head">
+          <span>连接分组</span
+          ><button
+            id="group-new"
+            class="text-button"
+            title="新建分组"
+            aria-label="新建分组"
+          >
+            <svg class="icon" aria-hidden="true"><use href="#icon-plus" /></svg>
+          </button>
+        </div>
+        <nav id="groups" aria-label="连接分组"></nav>
+        <div class="sidebar-foot">
+          <span>全局快捷键</span><kbd id="shortcut-label">Alt + Shift + R</kbd
+          ><small>连接默认桌面：Ctrl + Alt + F10</small>
+        </div>
+      </aside>
+      <section class="workspace">
+        <div class="workspace-head">
+          <div>
+            <h1 id="group-title">全部连接</h1>
+            <p id="connection-count" class="muted"></p>
+            <div class="sync-indicator">
+              <span id="sync-status" role="status">同步状态加载中</span
+              ><button id="sync-now" class="soft" type="button" disabled>
+                立即同步
+              </button>
+            </div>
+          </div>
+          <div class="toolbar">
+            <button id="sessions-return" class="soft" type="button" hidden>
+              远程会话
+            </button>
+            <div class="view-switch" aria-label="视图模式">
+              <button
+                id="view-list"
+                class="text-button"
+                title="列表视图"
+                aria-label="列表视图"
+              >
+                <svg class="icon" aria-hidden="true">
+                  <use href="#icon-list" />
+                </svg></button
+              ><button
+                id="view-grid"
+                class="text-button"
+                title="图标视图"
+                aria-label="图标视图"
+              >
+                <svg class="icon" aria-hidden="true">
+                  <use href="#icon-grid" />
+                </svg>
+              </button>
+            </div>
+            <button
+              id="new"
+              class="icon-button"
+              type="button"
+              title="新建连接"
+              aria-label="新建连接"
+            >
+              <svg class="icon" aria-hidden="true">
+                <use href="#icon-plus" />
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div id="profiles" aria-label="连接列表"></div>
+      </section>
+    </main>
+    <section id="session-view" class="session-view" hidden>
+      <aside class="session-sidebar" aria-label="远程连接">
+        <div class="session-sidebar-head">远程连接</div>
+        <label class="session-filter-label" for="session-group">连接分组</label>
+        <select id="session-group" aria-label="筛选连接分组"></select>
+        <label class="session-filter-label" for="session-search"
+          >搜索连接</label
+        >
+        <input
+          id="session-search"
+          type="search"
+          placeholder="搜索连接"
+          autocomplete="off"
+        />
+        <nav id="session-list" aria-label="会话列表"></nav>
+      </aside>
+      <div class="session-workspace">
+        <div class="session-toolbar">
+          <button id="back-connections" class="soft" type="button">
+            连接列表
+          </button>
+          <div
+            id="session-tabs"
+            class="session-tabs"
+            role="tablist"
+            aria-label="远程会话"
+          ></div>
+          <span id="session-status" class="muted" role="status"></span
+          ><span
+            id="session-resolution"
+            class="muted desktop-resolution"
+            title="远程桌面分辨率"
+            hidden
+          ></span
+          ><button
+            id="reconnect-session"
+            class="soft icon-button"
+            type="button"
+            title="按当前窗口大小重新连接"
+            aria-label="按当前窗口大小重新连接"
+          >
+            <svg class="icon" aria-hidden="true">
+              <use href="#icon-refresh" />
+            </svg></button
+          ><button
+            id="detach-session"
+            class="soft icon-button"
+            type="button"
+            title="在独立窗口中打开"
+            aria-label="在独立窗口中打开"
+          >
+            <svg class="icon" aria-hidden="true">
+              <use href="#icon-detach" />
+            </svg></button
+          ><button
+            id="fullscreen-session"
+            class="soft icon-button"
+            type="button"
+            title="全屏"
+            aria-label="全屏"
+          >
+            <svg class="icon" aria-hidden="true">
+              <use href="#icon-fullscreen" />
+            </svg></button
+          ><button id="disconnect-session" class="danger" type="button">
+            断开连接
+          </button>
+        </div>
+        <div id="embedded-surface" class="embedded-surface">
+          <div class="embedded-placeholder">
+            <div id="embedded-message">正在准备远程桌面…</div>
+            <div id="detached-actions" class="actions" hidden>
+              <button id="focus-detached" class="soft" type="button">
+                切换到独立窗口</button
+              ><button id="reattach-session" class="soft" type="button">
+                移回主窗口
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <div id="fullscreen-controls" class="fullscreen-controls" hidden>
+      <button
+        id="fullscreen-menu-toggle"
+        class="fullscreen-menu-toggle"
+        type="button"
+        aria-label="全屏菜单"
+        aria-expanded="false"
+      >
+        ☰
+      </button>
+      <div id="fullscreen-menu" class="fullscreen-menu" hidden>
+        <output
+          id="fullscreen-resolution"
+          class="muted desktop-resolution"
+          title="远程桌面分辨率"
+          hidden
+        ></output>
+        <button id="fullscreen-previous" type="button">上一个</button>
+        <button id="fullscreen-next" type="button">下一个</button>
+        <button id="fullscreen-reconnect" type="button">重新连接</button>
+        <button id="fullscreen-detach" type="button">独立窗口</button>
+        <button id="fullscreen-exit" type="button">退出全屏</button>
+      </div>
+    </div>
+    <dialog id="editor-dialog" aria-labelledby="editor-title">
+      <form id="editor">
+        <div class="dialog-head">
+          <div>
+            <h2 id="editor-title">新建连接</h2>
+          </div>
+          <button
+            type="button"
+            class="text-button"
+            data-close="editor-dialog"
+            title="关闭"
+            aria-label="关闭"
+          >
+            <svg class="icon" aria-hidden="true">
+              <use href="#icon-close" />
+            </svg>
+          </button>
+        </div>
+        <span id="default-mark" class="pill" hidden>默认连接</span>
+        <div class="fields">
+          <label
+            >连接名称<input
+              name="name"
+              required
+              maxlength="80"
+              placeholder="例如：办公室电脑"
+          /></label>
+          <div class="row address">
+            <label
+              >地址<input
+                name="host"
+                required
+                maxlength="253"
+                placeholder="主机名 / IPv4 / IPv6"
+                autocomplete="off" /></label
+            ><label
+              >端口<input
+                name="port"
+                type="number"
+                required
+                min="1"
+                max="65535"
+                value="3389"
+            /></label>
+          </div>
+          <div class="row">
+            <label
+              >用户名<input
+                name="user"
+                maxlength="128"
+                autocomplete="off" /></label
+            ><label
+              >域（可选）<input
+                name="domain"
+                maxlength="128"
+                autocomplete="off"
+            /></label>
+          </div>
+          <div>
+            <label
+              >密码（可选）<input
+                name="password"
+                type="password"
+                maxlength="512"
+                autocomplete="new-password"
+            /></label>
+            <p id="credential-hint" class="muted">
+              点击「保存」可保存密码。点击「连接」仅用一次。
+            </p>
+            <label id="forget-credential-label" class="setting" hidden
+              ><input name="forget_credential" type="checkbox" />
+              删除已保存的密码</label
+            >
+          </div>
+          <div class="row">
+            <label
+              >宽度（可选）<input
+                name="width"
+                type="number"
+                min="1"
+                max="8192"
+                placeholder="自动" /></label
+            ><label
+              >高度（可选）<input
+                name="height"
+                type="number"
+                min="1"
+                max="8192"
+                placeholder="自动"
+            /></label>
+          </div>
+          <label
+            >分组<select name="group_id">
+              <option value="">未分组</option>
+            </select></label
+          >
+        </div>
+        <div class="actions">
+          <button id="connect" type="submit">连接</button
+          ><button id="save" type="button" class="soft">保存</button
+          ><button id="set-default" type="button" class="soft">设为默认</button
+          ><button id="delete" type="button" class="danger">删除</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="settings-dialog" aria-labelledby="settings-title">
+      <div class="dialog-head">
+        <div>
+          <h2 id="settings-title">应用设置</h2>
+        </div>
+        <button
+          type="button"
+          class="text-button"
+          data-close="settings-dialog"
+          title="关闭"
+          aria-label="关闭"
+        >
+          <svg class="icon" aria-hidden="true"><use href="#icon-close" /></svg>
+        </button>
+      </div>
+      <div class="settings-body">
+        <div class="settings-tabs" role="tablist" aria-label="设置分类">
+          <button
+            id="settings-tab-startup"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            aria-controls="settings-panel-startup"
+            tabindex="0"
+          >
+            启动
+          </button>
+          <button
+            id="settings-tab-window"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="settings-panel-window"
+            tabindex="-1"
+          >
+            窗口
+          </button>
+          <button
+            id="settings-tab-shortcuts"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="settings-panel-shortcuts"
+            tabindex="-1"
+          >
+            快捷键
+          </button>
+        </div>
+        <section
+          id="settings-panel-startup"
+          class="settings-panel"
+          role="tabpanel"
+          aria-labelledby="settings-tab-startup"
+          tabindex="0"
+        >
+          <label class="setting"
+            ><input id="autostart" type="checkbox" disabled /> 登录 Windows
+            后启动</label
+          >
+          <label class="setting"
+            ><input id="silent-start" type="checkbox" /> 静默启动到托盘</label
+          >
+        </section>
+        <section
+          id="settings-panel-window"
+          class="settings-panel"
+          role="tabpanel"
+          aria-labelledby="settings-tab-window"
+          tabindex="0"
+          hidden
+        >
+          <label class="setting"
+            ><input id="close-to-tray" type="checkbox" />
+            关闭时隐藏到托盘</label
+          >
+          <label class="setting"
+            ><input id="minimize-to-tray" type="checkbox" />
+            最小化时隐藏到托盘</label
+          >
+        </section>
+        <section
+          id="settings-panel-shortcuts"
+          class="settings-panel"
+          role="tabpanel"
+          aria-labelledby="settings-tab-shortcuts"
+          tabindex="0"
+          hidden
+        >
+          <label class="setting"
+            ><input id="panel-shortcut-enabled" type="checkbox" />
+            启用主窗口切换快捷键</label
+          >
+          <label
+            >显示或隐藏主窗口<input
+              id="open-shortcut"
+              readonly
+              placeholder="点击后按下组合键"
+          /></label>
+          <p class="muted">
+            点击输入框，然后按下修饰键和一个按键。默认 Alt + Shift + R。
+          </p>
+          <button id="save-shortcut" type="button" class="soft">
+            保存快捷键
+          </button>
+          <p id="shortcut-status" class="muted"></p>
+        </section>
+      </div>
+    </dialog>
+    <dialog id="group-dialog" aria-labelledby="group-dialog-title">
+      <form id="group-form">
+        <div class="dialog-head">
+          <h2 id="group-dialog-title">新建分组</h2>
+          <button
+            type="button"
+            class="text-button"
+            data-close="group-dialog"
+            title="关闭"
+            aria-label="关闭"
+          >
+            <svg class="icon" aria-hidden="true">
+              <use href="#icon-close" />
+            </svg>
+          </button>
+        </div>
+        <label
+          >分组名称<input
+            id="group-name"
+            maxlength="80"
+            required
+            autocomplete="off"
+        /></label>
+        <div class="actions">
+          <button type="submit">保存</button
+          ><button type="button" class="soft" data-close="group-dialog">
+            取消
+          </button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+      <h2 id="confirm-title">确认操作</h2>
+      <p id="confirm-message"></p>
+      <div class="actions">
+        <button id="confirm-accept" class="danger" type="button">确认</button
+        ><button id="confirm-cancel" class="soft" type="button">取消</button>
+      </div>
+    </dialog>
+  </body>
+</html>

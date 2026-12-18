@@ -1,0 +1,1 @@
+{"identifier":"detached","description":"分离的 RDP 会话窗口","windows":["rdp-session-*"],"permissions":["core:event:allow-listen","core:event:allow-unlisten"]}

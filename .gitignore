@@ -1,0 +1,8 @@
+/target/
+/cargo/
+/src-tauri/gen/
+/cli/target/
+/core/target/
+/vendor/ai-config-sync/target/
+*.log
+*.exit

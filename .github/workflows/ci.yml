@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-tests:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.94.0
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check Rust formatting
+        run: cargo +1.94.0 fmt --all -- --check
+      - name: Test workspace
+        run: cargo +1.94.0 test --locked --workspace
+
+  frontend-smoke:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Install Playwright and Chromium, then test the UI
+        shell: pwsh
+        run: |
+          $playwrightDirectory = Join-Path $env:RUNNER_TEMP 'rdp-quick-playwright'
+          $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $playwrightDirectory 'browsers'
+          npm install --prefix $playwrightDirectory --no-save --no-package-lock playwright@1.55.1
+          if ($LASTEXITCODE -ne 0) { throw 'Playwright installation failed.' }
+          $playwrightPackage = Join-Path $playwrightDirectory 'node_modules/playwright'
+          node (Join-Path $playwrightPackage 'cli.js') install chromium
+          if ($LASTEXITCODE -ne 0) { throw 'Chromium installation failed.' }
+          $env:PLAYWRIGHT_MODULE = ([System.Uri](Join-Path $playwrightPackage 'index.mjs')).AbsoluteUri
+          node tests/ui-smoke.mjs
+          if ($LASTEXITCODE -ne 0) { throw 'UI smoke test failed.' }

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>远程桌面</title>
+    <link rel="stylesheet" href="style.css" />
+    <script defer src="detached.js"></script>
+  </head>
+  <body>
+    <svg
+      class="icon-sprite"
+      xmlns="http://www.w3.org/2000/svg"
+      aria-hidden="true"
+    >
+      <symbol id="icon-refresh" viewBox="0 0 24 24">
+        <path
+          d="M20 7v5h-5M4 17v-5h5M5 9a7 7 0 0 1 12-3l3 6M19 15a7 7 0 0 1-12 3l-3-6"
+        />
+      </symbol>
+    </svg>
+    <header class="session-toolbar detached-toolbar">
+      <strong id="detached-name">远程桌面</strong>
+      <span id="detached-status" class="muted" role="status">正在准备</span>
+      <span
+        id="detached-resolution"
+        class="muted desktop-resolution"
+        title="远程桌面分辨率"
+        hidden
+      ></span>
+      <button
+        id="detached-reconnect"
+        class="soft icon-button"
+        type="button"
+        title="按当前窗口大小重新连接"
+        aria-label="按当前窗口大小重新连接"
+        disabled
+      >
+        <svg class="icon" aria-hidden="true"><use href="#icon-refresh" /></svg>
+      </button>
+      <button
+        id="detached-fullscreen"
+        class="soft"
+        type="button"
+        aria-pressed="false"
+      >
+        全屏
+      </button>
+      <button id="detached-reattach" class="soft" type="button">
+        移回主窗口
+      </button>
+    </header>
+    <div id="detached-surface" class="embedded-surface detached-surface">
+      <div id="detached-message">正在准备远程桌面…</div>
+    </div>
+    <div id="fullscreen-controls" class="fullscreen-controls" hidden>
+      <button
+        id="fullscreen-menu-toggle"
+        class="fullscreen-menu-toggle"
+        type="button"
+        aria-label="全屏菜单"
+        aria-expanded="false"
+      >
+        ☰
+      </button>
+      <div id="fullscreen-menu" class="fullscreen-menu" hidden>
+        <output
+          id="fullscreen-resolution"
+          class="muted desktop-resolution"
+          title="远程桌面分辨率"
+          hidden
+        ></output>
+        <button id="fullscreen-previous" type="button">上一个</button>
+        <button id="fullscreen-next" type="button">下一个</button>
+        <button id="fullscreen-reconnect" type="button">重新连接</button>
+        <button id="fullscreen-reattach" type="button">移回主窗口</button>
+        <button id="fullscreen-exit" type="button">退出全屏</button>
+      </div>
+    </div>
+  </body>
+</html>

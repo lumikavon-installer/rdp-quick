@@ -1,0 +1,1 @@
+{"identifier":"main","description":"本地快连窗口，不开放 shell、文件系统或外部页面权限","windows":["main"],"permissions":["core:event:allow-listen","core:event:allow-unlisten","core:window:allow-start-dragging","core:window:allow-internal-toggle-maximize"]}
