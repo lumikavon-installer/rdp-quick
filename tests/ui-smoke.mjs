@@ -5,6 +5,7 @@ import {readFile} from "node:fs/promises";
 const {chromium}=await import(process.env.PLAYWRIGHT_MODULE||"playwright");
 const files=new Map(await Promise.all([
  ["/","index.html","text/html"],["/app.js","app.js","text/javascript"],["/style.css","style.css","text/css"],
+ ["/tools.js","tools.js","text/javascript"],["/tools.css","tools.css","text/css"],
  ["/detached.html","detached.html","text/html"],["/detached.js","detached.js","text/javascript"]
 ].map(async ([route,name,type])=>[route,[await readFile(new URL("../ui/"+name,import.meta.url)),type]])));
 const server=createServer((request,response)=>{
@@ -59,10 +60,13 @@ try{
      calls.push([command,structuredClone(args)]);
      switch(command){
       case "status":return {config:structuredClone(config),load_error:null,autostart,shortcuts:[config.open_shortcut,"Ctrl+Alt+F10"],platform_supported:true,tray_ready:true,dev_mode:devMode,saved_password_ids:Object.keys(credentials),window_visible:visible,workspace:structuredClone(workspace)};
-      case "save_config":
-       config=structuredClone(args.config);write("config",config);
-       if(args.credential?.action==="set")credentials[args.credential.id]=args.credential.password;
-       if(args.credential?.action==="remove")delete credentials[args.credential.id];
+       case "save_config":
+        config=structuredClone(args.config);write("config",config);
+        for(const id of Object.keys(credentials))if(!config.profiles.some(profile=>profile.id===id))delete credentials[id];
+        for(const credential of [args.credential,...(args.credentials??[])].filter(Boolean)){
+         if(credential.action==="set")credentials[credential.id]=credential.password;
+         if(credential.action==="remove")delete credentials[credential.id];
+        }
        write("credentials",credentials);return structuredClone(config);
       case "save_workspace":workspace=structuredClone(args.workspace);write("workspace",workspace);return;
       case "set_autostart":autostart=args.enabled;write("autostart",autostart);return autostart;
@@ -445,17 +449,42 @@ try{
       localStorage.setItem("fixture-workspace",JSON.stringify({selected_group:"all",session_ids:[],active_session:null,show_sessions:false}));
       localStorage.setItem("fixture-visible","true");
      });
-     await page.reload();
-     await page.locator('#profiles [data-sort-id="sort-1"] [data-sort-handle]').waitFor();
+      await page.reload();
+      await page.locator('#profiles [data-sort-id="sort-1"] [data-sort-handle]').waitFor();
+      if(viewport.width===1040&&devMode){
+       const separator=page.getByRole("separator",{name:"调整分组栏宽度"});
+       const box=await separator.boundingBox();
+       const previousWidth=(await page.evaluate(()=>window.fixture.config())).sidebar_width;
+       await page.mouse.move(box.x+box.width/2,box.y+box.height/2);
+       await page.mouse.down();
+       await page.mouse.move(box.x+box.width/2+65,box.y+box.height/2,{steps:8});
+       await page.mouse.up();
+       await page.waitForFunction(width=>window.fixture.config().sidebar_width>width,previousWidth);
+       const savedWidth=(await page.evaluate(()=>window.fixture.config())).sidebar_width;
+       await page.reload();
+       await page.locator('#profiles [data-sort-id="sort-1"]').waitFor();
+       assert.equal((await page.evaluate(()=>window.fixture.config())).sidebar_width,savedWidth,"sidebar width survives reload");
+       assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue('--sidebar-width').trim()),`${savedWidth}px`);
+      }
      const sortItem=(container,id)=>page.locator(`#${container} [data-sort-id="${id}"]`);
      const order=container=>page.locator(`#${container} [data-sort-id]`).evaluateAll(items=>items.map(item=>item.dataset.sortId));
      const savedOrder=container=>page.evaluate(container=>window.fixture.config()[container].map(item=>item.id),container);
      const waitForOrder=(container,expected)=>page.waitForFunction(({container,expected})=>
       JSON.stringify(window.fixture.config()[container].map(item=>item.id))===JSON.stringify(expected),{container,expected},{timeout:5000});
-     const dragBefore=async(container,source,target)=>{
-      const destination=sortItem(container,target),box=await destination.boundingBox();
-      assert.ok(box,`${container} ${target} must be visible`);
-      await sortItem(container,source).locator('[data-sort-handle]').dragTo(destination,{targetPosition:{x:2,y:2}});
+      const dragBefore=async(container,source,target,{label=false,feedback=true}={})=>{
+       const origin=sortItem(container,source).locator(label?'.group-name':'[data-sort-handle]');
+       const destination=sortItem(container,target);
+       await destination.scrollIntoViewIfNeeded();
+       await origin.scrollIntoViewIfNeeded();
+       const start=await origin.boundingBox(),end=await destination.boundingBox();
+       assert.ok(start&&end,`${container} drag endpoints must be visible`);
+       await page.mouse.move(start.x+start.width/2,start.y+start.height/2);
+       await page.mouse.down();
+       const x=Math.max(1,Math.min(viewport.width-1,end.x+Math.min(12,end.width/4)));
+       const y=Math.max(1,Math.min(viewport.height-1,end.y+Math.min(8,end.height/4)));
+       await page.mouse.move(x,y,{steps:12});
+       if(feedback)assert.equal(await destination.evaluate(element=>element.classList.contains('sort-before')),true,`${container} insertion feedback at ${x},${y}; start ${JSON.stringify(start)}, target ${JSON.stringify(end)}; hit ${await page.evaluate(([x,y])=>document.elementFromPoint(x,y)?.outerHTML.slice(0,300),[x,y])}`);
+       await page.mouse.up();
      };
      const groupRows=page.locator('#groups .group-row');
      assert.deepEqual((await groupRows.locator('.group-name').allTextContents()).slice(0,2),["全部连接","未分组"]);
@@ -470,15 +499,24 @@ try{
      assert.ok((await calls("save_config")).length>saveCount,"group drag must save config");
      assert.deepEqual(await order("groups"),["group-c","group-a","group-b"]);
      assert.deepEqual((await groupRows.locator('.group-name').allTextContents()).slice(0,2),["全部连接","未分组"]);
-     await page.evaluate(()=>{
-      window.fixtureDragStarts=0;
-      document.getElementById('groups').addEventListener('dragstart',()=>window.fixtureDragStarts++);
-     });
-     saveCount=(await calls("save_config")).length;
-     await dragBefore("groups","group-a","group-b");
-     assert.equal(await page.evaluate(()=>window.fixtureDragStarts),1,"no-op must still start a real drag");
+      saveCount=(await calls("save_config")).length;
+      await dragBefore("groups","group-a","group-b",{label:true});
      assert.deepEqual(await savedOrder("groups"),["group-c","group-a","group-b"]);
-     assert.equal((await calls("save_config")).length,saveCount,"no-op drag must not save");
+      assert.equal((await calls("save_config")).length,saveCount,"no-op drag must not save");
+      await dragBefore("groups","group-b","group-c",{label:true});
+      await waitForOrder("groups",["group-b","group-c","group-a"]);
+      assert.equal(await page.locator('#groups .group-button').filter({hasText:"全部连接"}).getAttribute("aria-current"),"true","dragging the label must not select the group");
+      // Move group B after C to restore the order used by the later checks.
+      const groupC=await sortItem("groups","group-c").boundingBox();
+      const groupB=await sortItem("groups","group-b").locator('[data-sort-handle]').boundingBox();
+      await page.mouse.move(groupB.x+groupB.width/2,groupB.y+groupB.height/2);
+      await page.mouse.down();
+      await page.mouse.move(groupC.x+groupC.width/2,groupC.y+groupC.height-4,{steps:12});
+      assert.equal(await sortItem("groups","group-c").evaluate(element=>element.classList.contains('sort-after')),true);
+      await page.mouse.up();
+      await waitForOrder("groups",["group-c","group-b","group-a"]);
+      await dragBefore("groups","group-a","group-b");
+      await waitForOrder("groups",["group-c","group-a","group-b"]);
      await page.reload();
      await sortItem("groups","group-c").waitFor();
      assert.deepEqual(await order("groups"),["group-c","group-a","group-b"],"group order survives reload");
@@ -512,13 +550,96 @@ try{
      await page.waitForFunction(()=>document.getElementById("session-status").textContent==="已连接");
      assert.deepEqual(await page.locator("#session-group option").evaluateAll(options=>options.map(option=>option.value)),["all","ungrouped","group-c","group-a","group-b"]);
      saveCount=(await calls("save_config")).length;
-     await dragBefore("session-list","sort-5","sort-1");
+      await dragBefore("session-list","sort-5","sort-1",{feedback:false});
      assert.equal((await calls("save_config")).length,saveCount,"session drag cannot cross activity sections");
-     await dragBefore("session-list","sort-3","sort-1");
-     await waitForOrder("profiles",["sort-5","sort-3","sort-1","sort-2","sort-4"]);
-     assert.equal(await sortItem("session-list","sort-5").locator(".session-list-item").getAttribute("aria-current"),"true");
+      await dragBefore("session-list","sort-3","sort-1");
+      await waitForOrder("profiles",["sort-5","sort-3","sort-1","sort-2","sort-4"]);
+      assert.equal(await sortItem("session-list","sort-5").locator(".session-list-item").getAttribute("aria-current"),"true");
 
-     await page.goto(origin+"/detached.html");
+      if(viewport.width===1040&&devMode){
+       await page.locator("#back-connections").click();
+       await sortItem("profiles","sort-4").getByRole("button",{name:"删除 排序连接四"}).click();
+       await page.locator("#confirm-dialog").waitFor({state:"visible"});
+       await page.keyboard.press("Escape");
+       await page.locator("#confirm-dialog").waitFor({state:"hidden"});
+       assert.ok((await savedOrder("profiles")).includes("sort-4"),"cancelling deletion preserves the profile");
+       await sortItem("profiles","sort-4").getByRole("button",{name:"删除 排序连接四"}).click();
+       await page.locator("#confirm-accept").click();
+       await page.waitForFunction(()=>!window.fixture.config().profiles.some(profile=>profile.id==="sort-4"));
+       await page.locator("#batch-delete").click();
+       await page.locator("#batch-select-all").click();
+       assert.equal(await page.locator("#profiles .batch-checkbox:checked").count(),4);
+       await page.getByRole("checkbox",{name:"选择 排序连接一"}).uncheck();
+       await page.locator("#batch-delete-confirm").click();
+       await page.locator("#confirm-dialog").waitFor({state:"visible"});
+       assert.match(await page.locator("#confirm-message").textContent(),/3/);
+       await page.keyboard.press("Escape");
+       await page.locator("#confirm-dialog").waitFor({state:"hidden"});
+       assert.equal((await savedOrder("profiles")).length,4);
+       await page.locator("#batch-delete-confirm").click();
+       await page.locator("#confirm-accept").click();
+       await waitForOrder("profiles",["sort-1"]);
+       assert.equal(await page.locator("#batch-controls").isVisible(),false);
+
+       await page.locator("#bulk-add").click();
+       await page.locator("#bulk-urls").fill("rdp://alpha:fixture-secret-a@bulk-a.example\nnot-an-rdp-url");
+       const beforeBulk=(await calls("save_config")).length;
+       await page.locator("#bulk-add-confirm").click();
+       assert.match(await page.locator("#bulk-error").textContent(),/2/);
+       assert.equal((await calls("save_config")).length,beforeBulk,"invalid batch must not save");
+       await page.locator("#bulk-urls").fill("rdp://alpha:fixture-secret-a@bulk-a.example\nrdp://beta:fixture-secret-b@bulk-b.example:3390\nrdp://alpha:ignored-secret@bulk-a.example");
+       await page.locator("#bulk-add-confirm").click();
+       await page.locator("#bulk-add-dialog").waitFor({state:"hidden"});
+       const bulkSave=(await calls("save_config")).at(-1);
+       assert.equal(bulkSave.credentials.length,2);
+       assert.deepEqual(bulkSave.credentials.map(entry=>entry.password),["fixture-secret-a","fixture-secret-b"]);
+       assert.ok(!JSON.stringify(bulkSave.config).includes("fixture-secret"));
+       assert.deepEqual(bulkSave.config.profiles.slice(-2).map(profile=>[profile.host,profile.port]),[["bulk-a.example",3389],["bulk-b.example",3390]]);
+       assert.equal(await page.locator("#bulk-urls").inputValue(),"");
+
+       const [download]=await Promise.all([page.waitForEvent("download"),page.locator("#export-connections").click()]);
+       const chunks=[];
+       for await(const chunk of await download.createReadStream())chunks.push(chunk);
+       const exportedText=Buffer.concat(chunks).toString("utf8");
+       assert.ok(!exportedText.includes("fixture-secret"),"export must exclude credentials");
+       const exported=JSON.parse(exportedText);
+       assert.equal(exported.format,"rdp-quick");
+       assert.ok(!Object.hasOwn(exported,"credentials"));
+       const imported=structuredClone(exported);
+       imported.profiles.push({...imported.profiles[0],id:"import-profile",name:"导入连接",host:"import.example",group_id:imported.groups[0].id});
+       imported.profiles.push({...imported.profiles[0],id:"import-variant",name:"同一主机的另一条连接",advanced:{font_antialias:true}});
+       const beforeImport=await page.evaluate(()=>window.fixture.config());
+       await page.locator("#import-file").setInputFiles({name:"connections.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify(imported))});
+       await page.waitForFunction(()=>window.fixture.config().profiles.some(profile=>profile.host==="import.example"));
+       const afterImport=await page.evaluate(()=>window.fixture.config());
+       assert.equal(afterImport.profiles.length,beforeImport.profiles.length+2,"import merges equivalent entries and retains connection variants");
+       assert.equal(afterImport.groups.length,beforeImport.groups.length,"import merges matching groups");
+       const newProfile=afterImport.profiles.find(profile=>profile.host==="import.example");
+       assert.equal(newProfile.group_id,beforeImport.groups[0].id);
+       assert.notEqual(newProfile.id,"import-profile");
+       assert.equal(afterImport.profiles.at(-1).advanced.font_antialias,true);
+       assert.equal(afterImport.sidebar_width,beforeImport.sidebar_width);
+       assert.equal(afterImport.default_id,beforeImport.default_id);
+       assert.equal(afterImport.view_mode,beforeImport.view_mode);
+       const invalidImport=structuredClone(exported);
+       invalidImport.profiles[0].password="injected-secret";
+       const beforeInvalid=(await calls("save_config")).length;
+       await page.locator("#import-file").setInputFiles({name:"invalid.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify(invalidImport))});
+       await page.waitForFunction(()=>document.getElementById("status").textContent.includes("导入失败"));
+       assert.equal((await calls("save_config")).length,beforeInvalid,"import rejects credential fields");
+
+       const beforeSearch=(await calls("connect_embedded")).length;
+       await page.keyboard.press("Control+p");
+       await page.locator("#quick-search-dialog").waitFor({state:"visible"});
+       await page.locator("#quick-search-input").fill("import.example");
+       assert.equal(await page.locator('#quick-search-results [role="option"]').count(),1);
+       await page.locator("#quick-search-input").press("ArrowDown");
+       await page.locator("#quick-search-input").press("Enter");
+       await waitForCall("connect_embedded",beforeSearch+1);
+       assert.equal((await calls("connect_embedded")).at(-1).profile.host,"import.example");
+      }
+
+      await page.goto(origin+"/detached.html");
      await page.waitForFunction(()=>document.getElementById("detached-name").textContent==="独立连接");
      assert.equal(await page.evaluate(()=>!document.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true}))),true,"detached view suppresses the context menu");
     assert.equal(await page.locator("#detached-status").textContent(),"正在连接");

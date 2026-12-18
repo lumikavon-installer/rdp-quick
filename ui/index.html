@@ -5,7 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>RDP快速连接</title>
     <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="tools.css" />
     <script defer src="app.js"></script>
+    <script defer src="tools.js"></script>
   </head>
   <body>
     <svg
@@ -166,6 +168,7 @@
           ><small>连接默认桌面：Ctrl + Alt + F10</small>
         </div>
       </aside>
+      <div class="sidebar-resizer" role="separator" aria-label="调整分组栏宽度" aria-orientation="vertical" tabindex="0"></div>
       <section class="workspace">
         <div class="workspace-head">
           <div>
@@ -179,6 +182,11 @@
             </div>
           </div>
           <div class="toolbar">
+            <button id="bulk-add" class="soft" type="button">批量添加</button>
+            <button id="import-connections" class="soft" type="button">导入</button>
+            <button id="export-connections" class="soft" type="button">导出</button>
+            <button id="quick-search" class="soft" type="button" title="快速搜索（Ctrl+P）">快速搜索</button>
+            <button id="batch-delete" class="danger" type="button">批量删除</button>
             <button id="sessions-return" class="soft" type="button" hidden>
               远程会话
             </button>
@@ -216,6 +224,12 @@
             </button>
           </div>
         </div>
+        <div id="batch-controls" class="batch-controls" hidden>
+          <button id="batch-select-all" class="soft" type="button">全选当前列表</button>
+          <span id="batch-selection-count" aria-live="polite">已选择 0 项</span>
+          <button id="batch-delete-confirm" class="danger" type="button">删除所选</button>
+          <button id="batch-delete-cancel" class="soft" type="button">取消</button>
+        </div>
         <div id="profiles" aria-label="连接列表"></div>
       </section>
     </main>
@@ -235,6 +249,7 @@
         />
         <nav id="session-list" aria-label="会话列表"></nav>
       </aside>
+      <div class="sidebar-resizer" role="separator" aria-label="调整会话栏宽度" aria-orientation="vertical" tabindex="0"></div>
       <div class="session-workspace">
         <div class="session-toolbar">
           <button id="back-connections" class="soft" type="button">

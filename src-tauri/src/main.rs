@@ -86,6 +86,7 @@ struct Config {
     groups: Vec<Group>,
     default_id: Option<String>,
     view_mode: ViewMode,
+    sidebar_width: u16,
     #[serde(rename = "rdpc_path", skip_serializing)]
     _legacy_client_path: serde::de::IgnoredAny,
     close_to_tray: bool,
@@ -101,6 +102,7 @@ impl Default for Config {
             groups: Vec::new(),
             default_id: None,
             view_mode: ViewMode::List,
+            sidebar_width: 225,
             _legacy_client_path: serde::de::IgnoredAny,
             close_to_tray: true,
             minimize_to_tray: true,
@@ -118,7 +120,10 @@ impl Config {
     }
 
     fn checked(mut self) -> Result<Self, String> {
-        if self.profiles.len() > 100 || self.groups.len() > 100 {
+        if self.profiles.len() > 100
+            || self.groups.len() > 100
+            || !(130..=620).contains(&self.sidebar_width)
+        {
             return Err("配置超出允许范围。".into());
         }
         self.open_shortcut = self.open_shortcut.trim().to_owned();
@@ -364,23 +369,45 @@ fn deserialize_secret<'de, D: serde::Deserializer<'de>>(
     String::deserialize(source).map(Zeroizing::new)
 }
 
-#[cfg(windows)]
-fn store_config_with_credentials(
-    path: &Path,
-    current: &Config,
-    config: &Config,
-    invalidated: &[&Profile],
-    change: Option<CredentialChange>,
-) -> Result<(), String> {
-    let mut edit = None;
-    if let Some(change) = change.as_ref() {
-        let (id, secret) = match change {
+fn check_credential_changes(changes: &[CredentialChange], config: &Config) -> Result<(), String> {
+    if changes.len() > 100 {
+        return Err("凭据数量超出允许范围。".into());
+    }
+    let mut ids = std::collections::HashSet::new();
+    for change in changes {
+        let id = match change {
             CredentialChange::Set { id, password } => {
+                #[cfg(windows)]
                 if !credentials::valid_password(password) {
                     return Err("密码无效或过长。".into());
                 }
-                (id, Some(password.as_str()))
+                #[cfg(not(windows))]
+                let _ = password;
+                id
             }
+            CredentialChange::Remove { id } => id,
+        };
+        if !ids.insert(id.as_str()) {
+            return Err("凭据连接 ID 重复。".into());
+        }
+        if !config.profiles.iter().any(|profile| profile.id == *id) {
+            return Err("找不到要保存凭据的连接。".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn store_config_with_credentials(
+    path: &Path,
+    config: &Config,
+    invalidated: &[&Profile],
+    changes: Vec<CredentialChange>,
+) -> Result<(), String> {
+    let mut edits = Vec::with_capacity(changes.len());
+    for change in &changes {
+        let (id, secret) = match change {
+            CredentialChange::Set { id, password } => (id, Some(password.as_str())),
             CredentialChange::Remove { id } => (id, None),
         };
         let profile = config
@@ -388,56 +415,47 @@ fn store_config_with_credentials(
             .iter()
             .find(|profile| profile.id == *id)
             .ok_or("找不到要保存凭据的连接。")?;
-        let previous = current
-            .profiles
-            .iter()
-            .find(|profile| profile.id == *id)
-            .unwrap_or(profile);
-        edit = Some((profile, secret, previous, credentials::read(previous)?));
+        edits.push((profile, secret));
     }
 
-    let mut obsolete = Vec::new();
-    for profile in invalidated {
-        if edit
-            .as_ref()
-            .is_some_and(|(edited, _, _, _)| edited.id == profile.id)
-        {
-            continue;
-        }
-        if let Some(secret) = credentials::read(profile)? {
-            obsolete.push((*profile, secret));
-        }
-    }
-
-    let mut removed = 0;
-    let mut edited = false;
+    let operations = invalidated
+        .iter()
+        .filter(|profile| !edits.iter().any(|(edited, _)| edited.id == profile.id))
+        .map(|profile| (*profile, None))
+        .chain(edits.iter().copied());
+    let snapshots = operations
+        .map(|(profile, secret)| {
+            Ok((
+                profile,
+                secret,
+                credentials::Credential::snapshot(&profile.id)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut applied = 0;
     let result = (|| {
-        for (profile, _) in &obsolete {
-            credentials::remove(&profile.id)?;
-            removed += 1;
-        }
-        if let Some((profile, secret, _, _)) = &edit {
+        for (profile, secret, snapshot) in &snapshots {
             if let Some(secret) = secret {
                 credentials::write(profile, secret)?;
-            } else {
+            } else if snapshot.is_some() {
                 credentials::remove(&profile.id)?;
             }
-            edited = true;
+            applied += 1;
         }
         store(path, config)
     })();
     if result.is_err() {
-        for (profile, secret) in obsolete.iter().take(removed) {
-            let _ = credentials::write(profile, secret);
+        let mut rollback_failed = false;
+        for (profile, secret, snapshot) in snapshots.iter().take(applied).rev() {
+            let restored = match snapshot {
+                Some(snapshot) => snapshot.restore(),
+                None if secret.is_some() => credentials::remove(&profile.id),
+                None => Ok(()),
+            };
+            rollback_failed |= restored.is_err();
         }
-        if edited {
-            if let Some((profile, _, previous, secret)) = edit {
-                if let Some(secret) = secret {
-                    let _ = credentials::write(previous, &secret);
-                } else {
-                    let _ = credentials::remove(&profile.id);
-                }
-            }
+        if rollback_failed {
+            return Err("保存失败，无法完全恢复 Windows 凭据。".into());
         }
     }
     result
@@ -448,6 +466,7 @@ fn save_config(
     app: AppHandle,
     config: Config,
     credential: Option<CredentialChange>,
+    credentials: Option<Vec<CredentialChange>>,
     expected_revision: Option<u64>,
     s: State<AppState>,
 ) -> Result<Config, String> {
@@ -458,7 +477,9 @@ fn save_config(
         {
             return Err("CONFIG_CHANGED".into());
         }
-        commit_config(&app, &s, &mut current, config, credential)?
+        let mut changes = credentials.unwrap_or_default();
+        changes.extend(credential);
+        commit_config(&app, &s, &mut current, config, changes)?
     };
     sync::local_changed(&app);
     Ok(saved)
@@ -469,12 +490,13 @@ fn commit_config(
     s: &AppState,
     current: &mut Config,
     config: Config,
-    credential: Option<CredentialChange>,
+    credentials: Vec<CredentialChange>,
 ) -> Result<Config, String> {
     if s.config_error.is_some() {
         return Err("配置未加载，未覆盖原文件。".into());
     }
     let config = config.checked()?;
+    check_credential_changes(&credentials, &config)?;
     let old_shortcut = current.registered_panel_shortcut()?;
     let new_shortcut = config.registered_panel_shortcut()?;
     let shortcut_changed =
@@ -482,11 +504,7 @@ fn commit_config(
     let register = new_shortcut.filter(|_| shortcut_changed);
     let shortcuts = app.global_shortcut();
     #[cfg(not(windows))]
-    if let Some(credential) = credential {
-        match credential {
-            CredentialChange::Set { id, password } => drop((id, password)),
-            CredentialChange::Remove { id } => drop(id),
-        }
+    if !credentials.is_empty() {
         return Err("保存 RDP 凭据仅支持 Windows。".into());
     }
     if let Some(new_shortcut) = register {
@@ -518,7 +536,7 @@ fn commit_config(
             workspace_written = true;
         }
         #[cfg(windows)]
-        return store_config_with_credentials(&s.path, current, &config, &invalidated, credential);
+        return store_config_with_credentials(&s.path, &config, &invalidated, credentials);
         #[cfg(not(windows))]
         store(&s.path, &config)
     })();
@@ -626,8 +644,26 @@ static CYCLE_APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 #[cfg(windows)]
 extern "C" fn native_cycle(direction: i32) {
     if let Some(app) = CYCLE_APP.get() {
-        let _ = app.emit_to("main", "rdp-cycle-session", direction);
+        if direction == 0 {
+            let _ = open_search(app);
+        } else {
+            let _ = app.emit_to("main", "rdp-cycle-session", direction);
+        }
     }
+}
+
+fn open_search(app: &AppHandle) -> Result<(), String> {
+    let target = app.clone();
+    app.run_on_main_thread(move || {
+        show(&target);
+        let _ = target.emit_to("main", "rdp-quick-search", ());
+    })
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn rdp_open_search(app: AppHandle) -> Result<(), String> {
+    open_search(&app)
 }
 
 #[tauri::command]
@@ -968,6 +1004,7 @@ fn main() {
             set_autostart,
             hide,
             rdp_cycle,
+            rdp_open_search,
             sync::rdp_sync_status,
             sync::rdp_sync_now,
             window_action,

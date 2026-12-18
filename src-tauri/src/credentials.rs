@@ -40,7 +40,30 @@ fn failure(action: &str, code: u32) -> String {
     format!("Windows Credential Manager {action} failed ({code})")
 }
 
-struct Credential(*mut CREDENTIALW);
+pub struct Credential(*mut CREDENTIALW);
+
+impl Credential {
+    pub fn snapshot(id: &str) -> Result<Option<Self>, String> {
+        let target = target(id)?;
+        let mut credential = std::ptr::null_mut();
+        if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) } != 0 {
+            return Ok(Some(Self(credential)));
+        }
+        let code = unsafe { GetLastError() };
+        if code == ERROR_NOT_FOUND {
+            Ok(None)
+        } else {
+            Err(failure("read", code))
+        }
+    }
+
+    pub fn restore(&self) -> Result<(), String> {
+        if unsafe { CredWriteW(self.0, 0) } == 0 {
+            return Err(failure("restore", unsafe { GetLastError() }));
+        }
+        Ok(())
+    }
+}
 
 impl Drop for Credential {
     fn drop(&mut self) {
@@ -59,18 +82,10 @@ impl Drop for Credential {
 }
 
 pub fn read(profile: &Profile) -> Result<Option<Zeroizing<String>>, String> {
-    let target = target(&profile.id)?;
     let binding = binding(profile)?;
-    let mut credential = std::ptr::null_mut();
-    if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) } == 0 {
-        let code = unsafe { GetLastError() };
-        return if code == ERROR_NOT_FOUND {
-            Ok(None)
-        } else {
-            Err(failure("read", code))
-        };
-    }
-    let credential = Credential(credential);
+    let Some(credential) = Credential::snapshot(&profile.id)? else {
+        return Ok(None);
+    };
     let stored = unsafe { &*credential.0 };
     if stored.CredentialBlob.is_null() || stored.CredentialBlobSize > CRED_MAX_CREDENTIAL_BLOB_SIZE
     {

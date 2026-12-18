@@ -12,6 +12,7 @@ let config = {
   minimize_to_tray: false,
   silent_start: true,
   view_mode: "list",
+  sidebar_width: 225,
   open_shortcut: "Alt+Shift+R",
   panel_shortcut_enabled: true,
 };
@@ -45,6 +46,8 @@ let sessions = [],
   fitSession = null,
   fitTimer = 0,
   syncPolling = false;
+let batchSelecting = false;
+const batchSelection = new Set();
 function make(tag, text, className) {
   const element = document.createElement(tag);
   if (text) element.textContent = text;
@@ -73,6 +76,8 @@ function normalize(value) {
     groups: value.groups ?? [],
     open_shortcut: value.open_shortcut || "Alt+Shift+R",
     view_mode: value.view_mode === "grid" ? "grid" : "list",
+    sidebar_width: Number.isFinite(value.sidebar_width)
+      ? Math.min(620, Math.max(130, value.sidebar_width)) : 225,
   };
 }
 function announce(message, error = false) {
@@ -227,117 +232,100 @@ function confirmAction(message) {
   });
 }
 let sortDrag = null;
-const sortMime = "application/x-rdp-quick-sort";
+let suppressSortClick = false;
 function clearSortFeedback() {
-  document
-    .querySelectorAll(".sort-before, .sort-after, .sort-dragging")
-    .forEach((item) =>
-      item.classList.remove("sort-before", "sort-after", "sort-dragging"),
-    );
+  document.querySelectorAll(".sort-before, .sort-after, .sort-dragging")
+    .forEach((item) => item.classList.remove("sort-before", "sort-after", "sort-dragging"));
 }
+function finishSort(event, cancelled = false) {
+  const drag = sortDrag;
+  if (!drag || (event && event.pointerId !== drag.pointerId)) return;
+  sortDrag = null;
+  if (drag.capture.hasPointerCapture(drag.pointerId))
+    drag.capture.releasePointerCapture(drag.pointerId);
+  const target = drag.target;
+  clearSortFeedback();
+  if (drag.moved) {
+    suppressSortClick = true;
+    setTimeout(() => { suppressSortClick = false; }, 0);
+  }
+  if (cancelled || !drag.moved || !target || !drag.row.isConnected ||
+      !target.row.isConnected || !canSave || saving) return;
+  const rows = [...drag.row.parentElement.children].filter(
+    (item) => item.dataset.sortScope === drag.scope,
+  );
+  const ids = rows.map((item) => item.dataset.sortId);
+  const source = ids.indexOf(drag.row.dataset.sortId);
+  const destination = ids.indexOf(target.row.dataset.sortId);
+  if (source < 0 || destination < 0 || source === destination) return;
+  const orderedIds = [...ids];
+  orderedIds.splice(source, 1);
+  orderedIds.splice(destination - (source < destination ? 1 : 0) + (target.before ? 0 : 1), 0, ids[source]);
+  if (orderedIds.every((id, index) => id === ids[index])) return;
+  const key = drag.scope === "groups" ? "groups" : "profiles";
+  const items = config[key], visibleIds = new Set(ids);
+  const visibleItems = items.filter((item) => visibleIds.has(item.id));
+  if (visibleItems.length !== ids.length ||
+      visibleItems.some((item, index) => item.id !== ids[index])) return;
+  const byId = new Map(visibleItems.map((item) => [item.id, item]));
+  let index = 0;
+  void update(key, items.map((item) =>
+    visibleIds.has(item.id) ? byId.get(orderedIds[index++]) : item,
+  ));
+}
+function beginSort(event, row, scope) {
+  if (event.button !== 0 || !event.isPrimary || !canSave || saving || sortDrag) return;
+  const capture = event.currentTarget;
+  sortDrag = { row, scope, capture, pointerId: event.pointerId,
+    x: event.clientX, y: event.clientY, moved: false, target: null };
+  capture.setPointerCapture(event.pointerId);
+}
+function moveSort(event) {
+  const drag = sortDrag;
+  if (!drag || event.pointerId !== drag.pointerId) return;
+  if (!drag.moved && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 5) return;
+  drag.moved = true;
+  event.preventDefault();
+  clearSortFeedback();
+  drag.row.classList.add("sort-dragging");
+  const row = document.elementFromPoint(event.clientX, event.clientY)?.closest("[data-sort-id]");
+  if (!row || row === drag.row || row.dataset.sortScope !== drag.scope ||
+      row.parentElement !== drag.row.parentElement) {
+    drag.target = null;
+    return;
+  }
+  const rect = row.getBoundingClientRect();
+  const horizontal = row.parentElement.id === "profiles" && config.view_mode === "grid";
+  const before = horizontal ? event.clientX < rect.left + rect.width / 2 :
+    event.clientY < rect.top + rect.height / 2;
+  row.classList.add(before ? "sort-before" : "sort-after");
+  drag.target = { row, before };
+}
+document.addEventListener("pointermove", moveSort);
+document.addEventListener("pointerup", (event) => { moveSort(event); finishSort(event); });
+document.addEventListener("pointercancel", (event) => finishSort(event, true));
+document.addEventListener("lostpointercapture", (event) => finishSort(event, true));
+document.addEventListener("click", (event) => {
+  if (!suppressSortClick) return;
+  suppressSortClick = false;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}, true);
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && sortDrag) finishSort(null, true);
+});
+window.addEventListener("blur", () => finishSort(null, true));
 function sortHandle(row, id, scope, label) {
   row.dataset.sortId = id;
   row.dataset.sortScope = scope;
   const grip = make("button", null, "sort-handle");
   grip.type = "button";
   grip.dataset.sortHandle = "";
-  grip.draggable = true;
   grip.disabled = !canSave || saving;
   grip.title = `拖动排序 ${label}`;
   grip.setAttribute("aria-label", grip.title);
   grip.append(actionIcon("grip"));
-  grip.addEventListener("dragstart", (event) => {
-    if (grip.disabled || !event.dataTransfer) return event.preventDefault();
-    clearSortFeedback();
-    const token = crypto.randomUUID();
-    sortDrag = { row, scope, token };
-    event.dataTransfer.effectAllowed = "move";
-    event.dataTransfer.setData(sortMime, token);
-    row.classList.add("sort-dragging");
-  });
-  grip.addEventListener("dragend", () => {
-    sortDrag = null;
-    clearSortFeedback();
-  });
-  row.addEventListener("dragover", (event) => {
-    if (
-      !sortDrag ||
-      !sortDrag.row.isConnected ||
-      sortDrag.row === row ||
-      sortDrag.scope !== scope ||
-      sortDrag.row.parentElement !== row.parentElement ||
-      !event.dataTransfer?.types.includes(sortMime) ||
-      saving ||
-      !canSave
-    )
-      return;
-    event.preventDefault();
-    event.dataTransfer.dropEffect = "move";
-    row.parentElement
-      .querySelectorAll(".sort-before, .sort-after")
-      .forEach((item) => item.classList.remove("sort-before", "sort-after"));
-    const rect = row.getBoundingClientRect();
-    const horizontal =
-      row.parentElement.id === "profiles" && config.view_mode === "grid";
-    const before = horizontal
-      ? event.clientX < rect.left + rect.width / 2
-      : event.clientY < rect.top + rect.height / 2;
-    row.classList.add(before ? "sort-before" : "sort-after");
-  });
-  row.addEventListener("dragleave", (event) => {
-    if (!(
-      event.relatedTarget instanceof Node && row.contains(event.relatedTarget)
-    ))
-      row.classList.remove("sort-before", "sort-after");
-  });
-  row.addEventListener("drop", (event) => {
-    const drag = sortDrag;
-    const before = row.classList.contains("sort-before");
-    const valid =
-      drag &&
-      drag.row.isConnected &&
-      drag.row !== row &&
-      drag.scope === scope &&
-      drag.row.parentElement === row.parentElement &&
-      event.dataTransfer?.getData(sortMime) === drag.token &&
-      (before || row.classList.contains("sort-after")) &&
-      canSave &&
-      !saving;
-    sortDrag = null;
-    clearSortFeedback();
-    if (!valid) return;
-    event.preventDefault();
-    const rows = [...row.parentElement.children].filter(
-      (item) => item.dataset.sortScope === scope,
-    );
-    const ids = rows.map((item) => item.dataset.sortId);
-    const source = ids.indexOf(drag.row.dataset.sortId);
-    const target = ids.indexOf(id);
-    if (source < 0 || target < 0) return;
-    const orderedIds = [...ids];
-    orderedIds.splice(source, 1);
-    orderedIds.splice(
-      target - (source < target ? 1 : 0) + (before ? 0 : 1),
-      0,
-      drag.row.dataset.sortId,
-    );
-    if (orderedIds.every((item, index) => item === ids[index])) return;
-    const key = scope === "groups" ? "groups" : "profiles";
-    const items = config[key];
-    const visibleIds = new Set(ids);
-    const visibleItems = items.filter((item) => visibleIds.has(item.id));
-    if (
-      visibleItems.length !== ids.length ||
-      visibleItems.some((item, index) => item.id !== ids[index])
-    )
-      return;
-    const byId = new Map(visibleItems.map((item) => [item.id, item]));
-    let index = 0;
-    const reordered = items.map((item) =>
-      visibleIds.has(item.id) ? byId.get(orderedIds[index++]) : item,
-    );
-    void update(key, reordered);
-  });
+  grip.addEventListener("pointerdown", (event) => beginSort(event, row, scope));
   return grip;
 }
 function renderGroups() {
@@ -373,6 +361,7 @@ function renderGroups() {
     row.append(button);
     if (!["all", "ungrouped"].includes(group.id)) {
       row.prepend(sortHandle(row, group.id, "groups", group.name));
+      button.addEventListener("pointerdown", (event) => beginSort(event, row, "groups"));
       const rename = make("button", null, "group-action"),
         remove = make("button", null, "group-action");
       rename.type = remove.type = "button";
@@ -407,6 +396,14 @@ function renderProfiles() {
         ? !p.group_id
         : p.group_id === selectedGroup),
   );
+  const visibleIds = new Set(profiles.map((profile) => profile.id));
+  for (const id of batchSelection) if (!visibleIds.has(id)) batchSelection.delete(id);
+  $("batch-controls").hidden = !batchSelecting;
+  $("batch-delete").hidden = batchSelecting;
+  $("batch-delete").disabled = !canSave || saving || !profiles.length;
+  $("batch-select-all").disabled = saving || !profiles.length;
+  $("batch-delete-confirm").disabled = saving || !canSave || !batchSelection.size;
+  $("batch-selection-count").textContent = `已选择 ${batchSelection.size} 项`;
   $("group-title").textContent = groupName();
   $("connection-count").textContent = `${profiles.length} 个连接`;
   $("view-list").setAttribute(
@@ -437,19 +434,37 @@ function renderProfiles() {
     if (p.id === config.default_id) title.append(make("span", "默认", "pill"));
     info.append(title, make("span", `${p.host}:${p.port}`, "profile-address"));
     const connectButton = make("button", null, "profile-connect icon-button"),
-      edit = make("button", null, "soft icon-button");
-    connectButton.type = edit.type = "button";
+      edit = make("button", null, "soft icon-button"),
+      remove = make("button", null, "danger icon-button");
+    connectButton.type = edit.type = remove.type = "button";
     connectButton.title = "连接";
     edit.title = "编辑";
     connectButton.setAttribute("aria-label", `连接 ${p.name}`);
     edit.setAttribute("aria-label", `编辑 ${p.name}`);
+    remove.title = "删除";
+    remove.setAttribute("aria-label", `删除 ${p.name}`);
     connectButton.append(actionIcon("connect"));
     edit.append(actionIcon("edit"));
+    remove.append(actionIcon("delete"));
     connectButton.disabled = !platform || connecting;
-    edit.disabled = !canSave;
+    edit.disabled = remove.disabled = !canSave || saving;
     connectButton.onclick = () => connect(p);
     edit.onclick = () => showProfile(p);
-    actions.append(connectButton, edit);
+    remove.onclick = () => void deleteProfiles([p.id]);
+    actions.append(connectButton, edit, remove);
+    if (batchSelecting) {
+      const checkbox = make("input", null, "batch-checkbox");
+      checkbox.type = "checkbox";
+      checkbox.checked = batchSelection.has(p.id);
+      checkbox.setAttribute("aria-label", `选择 ${p.name}`);
+      checkbox.onchange = () => {
+        if (checkbox.checked) batchSelection.add(p.id);
+        else batchSelection.delete(p.id);
+        $("batch-selection-count").textContent = `已选择 ${batchSelection.size} 项`;
+        $("batch-delete-confirm").disabled = !batchSelection.size || saving || !canSave;
+      };
+      card.append(checkbox);
+    }
     card.append(
       sortHandle(card, p.id, `profiles:${selectedGroup}`, p.name),
       icon,
@@ -477,6 +492,7 @@ function settings() {
     : "已停用";
 }
 function refresh() {
+  document.documentElement.style.setProperty("--sidebar-width", `${config.sidebar_width}px`);
   renderGroups();
   renderProfiles();
   renderSessionList();
@@ -521,7 +537,7 @@ function reconcileSessions() {
   scheduleSurface();
   persistWorkspace();
 }
-async function save(next, activate, credential) {
+async function save(next, activate, credential, credentials) {
   if (saving || !canSave) return false;
   saving = true;
   refresh();
@@ -529,10 +545,17 @@ async function save(next, activate, credential) {
     const args = { config: next };
     if (configRevision !== null) args.expectedRevision = configRevision;
     if (credential) args.credential = credential;
+    if (credentials) args.credentials = credentials;
+    const previousProfiles = config.profiles;
     config = normalize(await invoke("save_config", args));
     if (configRevision !== null) configRevision += 1;
-    if (credential?.action === "set") savedPasswordIds.add(credential.id);
-    if (credential?.action === "remove") savedPasswordIds.delete(credential.id);
+    for (const previous of previousProfiles)
+      if (!sameIdentity(previous, config.profiles.find((p) => p.id === previous.id)))
+        savedPasswordIds.delete(previous.id);
+    for (const edit of [...(credential ? [credential] : []), ...(credentials ?? [])]) {
+      if (edit.action === "set") savedPasswordIds.add(edit.id);
+      if (edit.action === "remove") savedPasswordIds.delete(edit.id);
+    }
     reconcileSessions();
     if (activate !== undefined) active = activate;
     announce("已保存本地配置。");
@@ -558,6 +581,47 @@ async function save(next, activate, credential) {
 }
 function update(key, value) {
   return save({ ...config, [key]: value });
+}
+function sidebarWidth(width) {
+  return Math.round(Math.min(620, Math.max(130, Math.min(width, Math.max(130, window.innerWidth - 320)))));
+}
+for (const separator of document.querySelectorAll(".sidebar-resizer")) {
+  let resize = null;
+  separator.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || !event.isPrimary || !canSave || saving) return;
+    resize = { pointerId: event.pointerId, previous: config.sidebar_width };
+    separator.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  });
+  separator.addEventListener("pointermove", (event) => {
+    if (!resize || event.pointerId !== resize.pointerId) return;
+    const width = sidebarWidth(event.clientX - separator.parentElement.getBoundingClientRect().left);
+    document.documentElement.style.setProperty("--sidebar-width", `${width}px`);
+    scheduleSurface();
+  });
+  const finish = (event, cancelled = false) => {
+    if (!resize || (event && event.pointerId !== resize.pointerId)) return;
+    const previous = resize.previous;
+    const pointerId = resize.pointerId;
+    resize = null;
+    if (separator.hasPointerCapture(pointerId)) separator.releasePointerCapture(pointerId);
+    const width = parseFloat(document.documentElement.style.getPropertyValue("--sidebar-width"));
+    if (cancelled || !canSave || saving || width === previous) {
+      document.documentElement.style.setProperty("--sidebar-width", `${config.sidebar_width}px`);
+      scheduleSurface();
+    } else void update("sidebar_width", width);
+  };
+  separator.addEventListener("pointerup", (event) => finish(event));
+  separator.addEventListener("pointercancel", (event) => finish(event, true));
+  separator.addEventListener("lostpointercapture", (event) => finish(event, true));
+  separator.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && resize) { finish(null, true); return; }
+    if (!["ArrowLeft", "ArrowRight"].includes(event.key) || !canSave || saving) return;
+    event.preventDefault();
+    const width = sidebarWidth(separator.getBoundingClientRect().left - separator.parentElement.getBoundingClientRect().left + (event.key === "ArrowLeft" ? -10 : 10));
+    if (width !== config.sidebar_width) void update("sidebar_width", width);
+  });
+  window.addEventListener("blur", () => finish(null, true));
 }
 async function showProfile(profile) {
   if (
@@ -1253,29 +1317,35 @@ $("save").onclick = async () => {
   }
 };
 $("set-default").onclick = () => void update("default_id", active);
-$("delete").onclick = async () => {
-  if (!active || !(await confirmAction("删除这条保存的连接？"))) return;
-  const deletedId = active,
-    profiles = config.profiles.filter((p) => p.id !== deletedId);
-  if (
-    await save(
-      {
-        ...config,
-        profiles,
-        default_id:
-          config.default_id === active
-            ? (profiles[0]?.id ?? null)
-            : config.default_id,
-      },
-      null,
-    )
-  ) {
-    savedPasswordIds.delete(deletedId);
-    fields.password.value = "";
-    $("editor-dialog").close();
-    dirty = false;
+async function deleteProfiles(ids) {
+  const selected = new Set(ids.filter((id) => config.profiles.some((p) => p.id === id)));
+  if (!selected.size || !(await confirmAction(`删除所选的 ${selected.size} 条连接？`))) return false;
+  const profiles = config.profiles.filter((p) => !selected.has(p.id));
+  const deletingActive = selected.has(active);
+  if (await save({ ...config, profiles,
+    default_id: selected.has(config.default_id) ? (profiles[0]?.id ?? null) : config.default_id,
+  }, deletingActive ? null : undefined)) {
+    batchSelection.clear();
+    batchSelecting = false;
+    refresh();
+    if (deletingActive && $("editor-dialog").open) {
+      fields.password.value = "";
+      $("editor-dialog").close();
+      dirty = false;
+    }
+    return true;
   }
+  return false;
+}
+$("delete").onclick = () => { if (active) void deleteProfiles([active]); };
+$("batch-delete").onclick = () => { batchSelecting = true; batchSelection.clear(); refresh(); };
+$("batch-delete-cancel").onclick = () => { batchSelecting = false; batchSelection.clear(); refresh(); };
+$("batch-select-all").onclick = () => {
+  for (const card of $("profiles").querySelectorAll("[data-sort-id]"))
+    batchSelection.add(card.dataset.sortId);
+  renderProfiles();
 };
+$("batch-delete-confirm").onclick = () => void deleteProfiles([...batchSelection]);
 $("group-new").onclick = () => void editGroup(null);
 $("group-form").onsubmit = async (event) => {
   event.preventDefault();

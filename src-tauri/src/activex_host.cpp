@@ -40,6 +40,7 @@ struct CycleHook {
     void (*callback)(int) = nullptr;
     bool pressed_left = false;
     bool pressed_right = false;
+    bool pressed_search = false;
     ~CycleHook() { if (hook) UnhookWindowsHookEx(hook); }
 };
 thread_local CycleHook cycle_hook;
@@ -47,7 +48,7 @@ thread_local CycleHook cycle_hook;
 LRESULT CALLBACK intercept_cycle(int code, WPARAM removed, LPARAM message_pointer) {
     if (code >= 0 && removed == PM_REMOVE && message_pointer) {
         auto message = reinterpret_cast<MSG*>(message_pointer);
-        if ((message->wParam == VK_LEFT || message->wParam == VK_RIGHT) &&
+        if ((message->wParam == VK_LEFT || message->wParam == VK_RIGHT || message->wParam == 'P') &&
             (message->message == WM_KEYDOWN || message->message == WM_SYSKEYDOWN ||
              message->message == WM_KEYUP || message->message == WM_SYSKEYUP)) {
             HWND active_host = nullptr;
@@ -60,13 +61,16 @@ LRESULT CALLBACK intercept_cycle(int code, WPARAM removed, LPARAM message_pointe
                     break;
                 }
             }
-            bool& pressed = message->wParam == VK_LEFT ? cycle_hook.pressed_left : cycle_hook.pressed_right;
+            const bool search = message->wParam == 'P';
+            bool& pressed = search ? cycle_hook.pressed_search :
+                (message->wParam == VK_LEFT ? cycle_hook.pressed_left : cycle_hook.pressed_right);
             const bool key_down = message->message == WM_KEYDOWN || message->message == WM_SYSKEYDOWN;
             const bool alt_down = (message->lParam & (1LL << 29)) || (GetKeyState(VK_MENU) & 0x8000);
+            const bool ctrl_down = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
             const bool first_press = !(message->lParam & (1LL << 30));
             if (active_host && key_down && (pressed ||
-                (first_press && alt_down && !(GetKeyState(VK_CONTROL) & 0x8000)))) {
-                int direction = message->wParam == VK_LEFT ? -1 : 1;
+                (first_press && (search ? (ctrl_down && !alt_down) : (alt_down && !ctrl_down))))) {
+                int direction = search ? 0 : (message->wParam == VK_LEFT ? -1 : 1);
                 bool notify = !pressed;
                 pressed = true;
                 message->message = WM_NULL;

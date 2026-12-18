@@ -168,7 +168,8 @@ impl ConfigAdapter for Adapter {
         }
         let mut current = state.config.lock().map_err(|_| "SYNC_CONFIG")?;
         let merged = merge(&current, value, expected_sha256)?;
-        commit_config(&self.0, &state, &mut current, merged, None).map_err(|_| "SYNC_CONFIG")?;
+        commit_config(&self.0, &state, &mut current, merged, Vec::new())
+            .map_err(|_| "SYNC_CONFIG")?;
         drop(current);
         let _ = self.0.emit("rdp-config-updated", ());
         Ok(())

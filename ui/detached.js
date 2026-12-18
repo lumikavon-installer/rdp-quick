@@ -226,6 +226,11 @@ reattachButton.onclick = async () => {
   }
 };
 document.addEventListener("keydown", (event) => {
+  if (event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey && event.key.toLowerCase() === "p") {
+    event.preventDefault();
+    void invoke("rdp_open_search").catch((error) => { statusLabel.textContent = String(error); });
+    return;
+  }
   if (
     event.altKey &&
     !event.ctrlKey &&

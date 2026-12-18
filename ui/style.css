@@ -8,6 +8,7 @@
   --sub: #9aacc1;
   --accent: #73c9f5;
   --blue: #2869b4;
+  --sidebar-width: 225px;
 }
 * {
   box-sizing: border-box;
@@ -171,8 +172,15 @@ main,
 }
 main {
   display: grid;
-  grid-template-columns: 225px minmax(0, 1fr);
+  grid-template-columns: min(var(--sidebar-width), max(130px, calc(100vw - 320px))) 6px minmax(0, 1fr);
 }
+.sidebar-resizer {
+  cursor: col-resize;
+  touch-action: none;
+  background: #131e2c;
+  border-right: 1px solid var(--line);
+}
+.sidebar-resizer:hover, .sidebar-resizer:focus-visible { background: var(--accent); }
 .sidebar {
   min-width: 0;
   min-height: 0;
@@ -223,7 +231,9 @@ main {
   background: transparent;
   color: var(--sub);
   cursor: grab;
+  touch-action: none;
 }
+.group-row[data-sort-id] .group-button { touch-action: none; user-select: none; }
 .sort-handle:active {
   cursor: grabbing;
 }
@@ -362,6 +372,9 @@ kbd,
 .workspace-head {
   margin-bottom: 24px;
 }
+.toolbar { flex-wrap: wrap; justify-content: end; }
+.batch-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 14px; }
+.batch-checkbox { flex: none; accent-color: var(--accent); }
 .workspace h1 {
   font-size: 23px;
   margin: 2px 0;
@@ -484,7 +497,7 @@ kbd,
 }
 .session-view {
   display: grid;
-  grid-template-columns: 225px minmax(0, 1fr);
+  grid-template-columns: min(var(--sidebar-width), max(130px, calc(100vw - 320px))) 6px minmax(0, 1fr);
 }
 .session-sidebar {
   min-width: 0;
@@ -625,6 +638,7 @@ kbd,
 .session-fullscreen .titlebar,
 .session-fullscreen #status,
 .session-fullscreen .session-sidebar,
+.session-fullscreen .sidebar-resizer,
 .session-fullscreen .session-toolbar {
   display: none;
 }
@@ -802,12 +816,6 @@ input[readonly] {
   .workspace {
     padding: 22px 18px;
   }
-  main {
-    grid-template-columns: 185px minmax(0, 1fr);
-  }
-  .session-view {
-    grid-template-columns: 185px minmax(0, 1fr);
-  }
   .session-toolbar {
     gap: 5px;
     padding-inline: 8px;
@@ -827,12 +835,6 @@ input[readonly] {
   }
 }
 @media (max-width: 560px) {
-  main {
-    grid-template-columns: 130px minmax(0, 1fr);
-  }
-  .session-view {
-    grid-template-columns: 130px minmax(0, 1fr);
-  }
   .session-sidebar {
     padding-inline: 5px;
   }
