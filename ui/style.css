@@ -212,6 +212,64 @@ main {
   align-items: center;
   border-radius: 6px;
 }
+.sort-handle {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  min-width: 24px;
+  min-height: 30px;
+  padding: 0;
+  background: transparent;
+  color: var(--sub);
+  cursor: grab;
+}
+.sort-handle:active {
+  cursor: grabbing;
+}
+.sort-handle .icon {
+  width: 16px;
+  height: 16px;
+}
+[data-sort-id] {
+  position: relative;
+}
+.sort-dragging {
+  opacity: 0.5;
+}
+.sort-before::before,
+.sort-after::after {
+  content: "";
+  position: absolute;
+  z-index: 1;
+  left: 2px;
+  right: 2px;
+  height: 3px;
+  border-radius: 2px;
+  background: #68c8ff;
+  pointer-events: none;
+}
+.sort-before::before {
+  top: -2px;
+}
+.sort-after::after {
+  bottom: -2px;
+}
+#profiles.grid .sort-before::before,
+#profiles.grid .sort-after::after {
+  top: 2px;
+  bottom: 2px;
+  width: 3px;
+  height: auto;
+}
+#profiles.grid .sort-before::before {
+  left: -2px;
+  right: auto;
+}
+#profiles.grid .sort-after::after {
+  right: -2px;
+  left: auto;
+}
 .group-row:hover {
   background: #1c2c40;
 }
@@ -392,6 +450,11 @@ kbd,
   align-items: flex-start;
   flex-direction: column;
 }
+.grid .profile > .sort-handle {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+}
 .grid .profile-info {
   width: 100%;
 }
@@ -467,6 +530,14 @@ kbd,
   padding: 8px;
   text-align: left;
   background: transparent;
+}
+.session-list-row {
+  display: flex;
+  align-items: center;
+}
+.session-list-row .session-list-item {
+  flex: 1;
+  min-width: 0;
 }
 .session-list-item[aria-current="true"] {
   background: #243e59;

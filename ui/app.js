@@ -226,6 +226,120 @@ function confirmAction(message) {
     }
   });
 }
+let sortDrag = null;
+const sortMime = "application/x-rdp-quick-sort";
+function clearSortFeedback() {
+  document
+    .querySelectorAll(".sort-before, .sort-after, .sort-dragging")
+    .forEach((item) =>
+      item.classList.remove("sort-before", "sort-after", "sort-dragging"),
+    );
+}
+function sortHandle(row, id, scope, label) {
+  row.dataset.sortId = id;
+  row.dataset.sortScope = scope;
+  const grip = make("button", null, "sort-handle");
+  grip.type = "button";
+  grip.dataset.sortHandle = "";
+  grip.draggable = true;
+  grip.disabled = !canSave || saving;
+  grip.title = `拖动排序 ${label}`;
+  grip.setAttribute("aria-label", grip.title);
+  grip.append(actionIcon("grip"));
+  grip.addEventListener("dragstart", (event) => {
+    if (grip.disabled || !event.dataTransfer) return event.preventDefault();
+    clearSortFeedback();
+    const token = crypto.randomUUID();
+    sortDrag = { row, scope, token };
+    event.dataTransfer.effectAllowed = "move";
+    event.dataTransfer.setData(sortMime, token);
+    row.classList.add("sort-dragging");
+  });
+  grip.addEventListener("dragend", () => {
+    sortDrag = null;
+    clearSortFeedback();
+  });
+  row.addEventListener("dragover", (event) => {
+    if (
+      !sortDrag ||
+      !sortDrag.row.isConnected ||
+      sortDrag.row === row ||
+      sortDrag.scope !== scope ||
+      sortDrag.row.parentElement !== row.parentElement ||
+      !event.dataTransfer?.types.includes(sortMime) ||
+      saving ||
+      !canSave
+    )
+      return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "move";
+    row.parentElement
+      .querySelectorAll(".sort-before, .sort-after")
+      .forEach((item) => item.classList.remove("sort-before", "sort-after"));
+    const rect = row.getBoundingClientRect();
+    const horizontal =
+      row.parentElement.id === "profiles" && config.view_mode === "grid";
+    const before = horizontal
+      ? event.clientX < rect.left + rect.width / 2
+      : event.clientY < rect.top + rect.height / 2;
+    row.classList.add(before ? "sort-before" : "sort-after");
+  });
+  row.addEventListener("dragleave", (event) => {
+    if (!(
+      event.relatedTarget instanceof Node && row.contains(event.relatedTarget)
+    ))
+      row.classList.remove("sort-before", "sort-after");
+  });
+  row.addEventListener("drop", (event) => {
+    const drag = sortDrag;
+    const before = row.classList.contains("sort-before");
+    const valid =
+      drag &&
+      drag.row.isConnected &&
+      drag.row !== row &&
+      drag.scope === scope &&
+      drag.row.parentElement === row.parentElement &&
+      event.dataTransfer?.getData(sortMime) === drag.token &&
+      (before || row.classList.contains("sort-after")) &&
+      canSave &&
+      !saving;
+    sortDrag = null;
+    clearSortFeedback();
+    if (!valid) return;
+    event.preventDefault();
+    const rows = [...row.parentElement.children].filter(
+      (item) => item.dataset.sortScope === scope,
+    );
+    const ids = rows.map((item) => item.dataset.sortId);
+    const source = ids.indexOf(drag.row.dataset.sortId);
+    const target = ids.indexOf(id);
+    if (source < 0 || target < 0) return;
+    const orderedIds = [...ids];
+    orderedIds.splice(source, 1);
+    orderedIds.splice(
+      target - (source < target ? 1 : 0) + (before ? 0 : 1),
+      0,
+      drag.row.dataset.sortId,
+    );
+    if (orderedIds.every((item, index) => item === ids[index])) return;
+    const key = scope === "groups" ? "groups" : "profiles";
+    const items = config[key];
+    const visibleIds = new Set(ids);
+    const visibleItems = items.filter((item) => visibleIds.has(item.id));
+    if (
+      visibleItems.length !== ids.length ||
+      visibleItems.some((item, index) => item.id !== ids[index])
+    )
+      return;
+    const byId = new Map(visibleItems.map((item) => [item.id, item]));
+    let index = 0;
+    const reordered = items.map((item) =>
+      visibleIds.has(item.id) ? byId.get(orderedIds[index++]) : item,
+    );
+    void update(key, reordered);
+  });
+  return grip;
+}
 function renderGroups() {
   const nav = $("groups");
   nav.replaceChildren();
@@ -258,6 +372,7 @@ function renderGroups() {
     };
     row.append(button);
     if (!["all", "ungrouped"].includes(group.id)) {
+      row.prepend(sortHandle(row, group.id, "groups", group.name));
       const rename = make("button", null, "group-action"),
         remove = make("button", null, "group-action");
       rename.type = remove.type = "button";
@@ -335,7 +450,12 @@ function renderProfiles() {
     connectButton.onclick = () => connect(p);
     edit.onclick = () => showProfile(p);
     actions.append(connectButton, edit);
-    card.append(icon, info, actions);
+    card.append(
+      sortHandle(card, p.id, `profiles:${selectedGroup}`, p.name),
+      icon,
+      info,
+      actions,
+    );
     list.append(card);
   }
 }
@@ -526,6 +646,25 @@ function renderSessionList() {
       session.state !== "disconnected" &&
       matches(byId.get(session.id) ?? session.profile),
   );
+  const profileOrder = new Map(
+    config.profiles.map((profile, index) => [profile.id, index]),
+  );
+  const savedLive = live
+    .filter(
+      (session) =>
+        session.saved && sameIdentity(session.profile, byId.get(session.id)),
+    )
+    .sort(
+      (left, right) => profileOrder.get(left.id) - profileOrder.get(right.id),
+    );
+  let savedIndex = 0;
+  for (let index = 0; index < live.length; index++) {
+    if (
+      live[index].saved &&
+      sameIdentity(live[index].profile, byId.get(live[index].id))
+    )
+      live[index] = savedLive[savedIndex++];
+  }
   const liveIds = new Set(live.map((session) => session.id));
   const offline = config.profiles.filter(
     (profile) => !liveIds.has(profile.id) && matches(profile),
@@ -569,7 +708,21 @@ function renderSessionList() {
       );
       button.onclick = () =>
         online ? void selectSession(entry) : void connect(profile);
-      list.append(button);
+      const row = make("div", null, "session-list-row");
+      if (
+        !online ||
+        (entry.saved && sameIdentity(entry.profile, byId.get(entry.id)))
+      )
+        row.append(
+          sortHandle(
+            row,
+            profile.id,
+            `session:${online}:${selectedGroup}:${search}`,
+            profile.name,
+          ),
+        );
+      row.append(button);
+      list.append(row);
     }
     if (!entries.length)
       list.append(make("p", "暂无连接", "session-list-empty"));

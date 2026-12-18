@@ -425,9 +425,100 @@ try{
     await page.waitForFunction(action=>window.fixture.calls.some(([command,args])=>command==="window_action"&&args.action===action),action);
    }
    await page.locator("#hide").click();
-    await waitForCall("hide");
-    await checkOverflow();
-    await page.goto(origin+"/detached.html");
+     await waitForCall("hide");
+     await checkOverflow();
+
+     // Seed an isolated ordering fixture after the existing RDP scenarios.
+     await page.evaluate(()=>{
+      const config=window.fixture.config(),base=config.profiles[0];
+      config.groups=[{id:"group-a",name:"排序甲"},{id:"group-b",name:"排序乙"},{id:"group-c",name:"排序丙"}];
+      config.profiles=[
+       {...base,id:"sort-1",name:"排序连接一",group_id:"group-a"},
+       {...base,id:"sort-2",name:"排序连接二",group_id:"group-b"},
+       {...base,id:"sort-3",name:"排序连接三",group_id:"group-a"},
+       {...base,id:"sort-4",name:"排序连接四",group_id:null},
+       {...base,id:"sort-5",name:"排序连接五",group_id:"group-a"}
+      ];
+      config.default_id="sort-1";
+      config.view_mode="list";
+      localStorage.setItem("fixture-config",JSON.stringify(config));
+      localStorage.setItem("fixture-workspace",JSON.stringify({selected_group:"all",session_ids:[],active_session:null,show_sessions:false}));
+      localStorage.setItem("fixture-visible","true");
+     });
+     await page.reload();
+     await page.locator('#profiles [data-sort-id="sort-1"] [data-sort-handle]').waitFor();
+     const sortItem=(container,id)=>page.locator(`#${container} [data-sort-id="${id}"]`);
+     const order=container=>page.locator(`#${container} [data-sort-id]`).evaluateAll(items=>items.map(item=>item.dataset.sortId));
+     const savedOrder=container=>page.evaluate(container=>window.fixture.config()[container].map(item=>item.id),container);
+     const waitForOrder=(container,expected)=>page.waitForFunction(({container,expected})=>
+      JSON.stringify(window.fixture.config()[container].map(item=>item.id))===JSON.stringify(expected),{container,expected},{timeout:5000});
+     const dragBefore=async(container,source,target)=>{
+      const destination=sortItem(container,target),box=await destination.boundingBox();
+      assert.ok(box,`${container} ${target} must be visible`);
+      await sortItem(container,source).locator('[data-sort-handle]').dragTo(destination,{targetPosition:{x:2,y:2}});
+     };
+     const groupRows=page.locator('#groups .group-row');
+     assert.deepEqual((await groupRows.locator('.group-name').allTextContents()).slice(0,2),["全部连接","未分组"]);
+     assert.equal(await groupRows.nth(0).locator('[data-sort-handle]').count(),0);
+     assert.equal(await groupRows.nth(1).locator('[data-sort-handle]').count(),0);
+     assert.equal(await groupRows.nth(0).getAttribute('data-sort-id'),null);
+     assert.equal(await groupRows.nth(1).getAttribute('data-sort-id'),null);
+     assert.deepEqual(await order("groups"),["group-a","group-b","group-c"]);
+     let saveCount=(await calls("save_config")).length;
+     await dragBefore("groups","group-c","group-a");
+     await waitForOrder("groups",["group-c","group-a","group-b"]);
+     assert.ok((await calls("save_config")).length>saveCount,"group drag must save config");
+     assert.deepEqual(await order("groups"),["group-c","group-a","group-b"]);
+     assert.deepEqual((await groupRows.locator('.group-name').allTextContents()).slice(0,2),["全部连接","未分组"]);
+     await page.evaluate(()=>{
+      window.fixtureDragStarts=0;
+      document.getElementById('groups').addEventListener('dragstart',()=>window.fixtureDragStarts++);
+     });
+     saveCount=(await calls("save_config")).length;
+     await dragBefore("groups","group-a","group-b");
+     assert.equal(await page.evaluate(()=>window.fixtureDragStarts),1,"no-op must still start a real drag");
+     assert.deepEqual(await savedOrder("groups"),["group-c","group-a","group-b"]);
+     assert.equal((await calls("save_config")).length,saveCount,"no-op drag must not save");
+     await page.reload();
+     await sortItem("groups","group-c").waitFor();
+     assert.deepEqual(await order("groups"),["group-c","group-a","group-b"],"group order survives reload");
+     assert.deepEqual(await savedOrder("groups"),["group-c","group-a","group-b"]);
+
+     saveCount=(await calls("save_config")).length;
+     await dragBefore("profiles","sort-3","sort-1");
+     await waitForOrder("profiles",["sort-3","sort-1","sort-2","sort-4","sort-5"]);
+     assert.ok((await calls("save_config")).length>saveCount,"list drag must save config");
+     assert.deepEqual(await order("profiles"),await savedOrder("profiles"));
+     await page.locator("#view-grid").click();
+     await page.waitForFunction(()=>window.fixture.config().view_mode==="grid");
+     assert.deepEqual(await order("profiles"),["sort-3","sort-1","sort-2","sort-4","sort-5"],"grid uses list order");
+     await dragBefore("profiles","sort-1","sort-3");
+     await waitForOrder("profiles",["sort-1","sort-3","sort-2","sort-4","sort-5"]);
+     assert.deepEqual(await order("profiles"),await savedOrder("profiles"),"grid drag updates config order");
+     await page.locator('#groups .group-button').filter({hasText:"排序甲"}).click();
+     assert.deepEqual(await order("profiles"),["sort-1","sort-3","sort-5"]);
+     const memberships=await page.evaluate(()=>Object.fromEntries(window.fixture.config().profiles.map(profile=>[profile.id,profile.group_id])));
+     await dragBefore("profiles","sort-5","sort-1");
+     await waitForOrder("profiles",["sort-5","sort-1","sort-2","sort-4","sort-3"]);
+     assert.deepEqual(await order("profiles"),["sort-5","sort-1","sort-3"]);
+     assert.deepEqual(await page.evaluate(()=>Object.fromEntries(window.fixture.config().profiles.map(profile=>[profile.id,profile.group_id]))),memberships,"filtered drag preserves group membership");
+     await page.locator('#groups .group-button').filter({hasText:"全部连接"}).click();
+     assert.deepEqual(await order("profiles"),["sort-5","sort-1","sort-2","sort-4","sort-3"],"hidden profile slots stay fixed");
+     await page.reload();
+     await sortItem("profiles","sort-5").waitFor();
+     assert.deepEqual(await order("profiles"),["sort-5","sort-1","sort-2","sort-4","sort-3"],"profile order survives reload");
+
+     await sortItem("profiles","sort-5").getByRole("button",{name:"连接 排序连接五"}).click();
+     await page.waitForFunction(()=>document.getElementById("session-status").textContent==="已连接");
+     assert.deepEqual(await page.locator("#session-group option").evaluateAll(options=>options.map(option=>option.value)),["all","ungrouped","group-c","group-a","group-b"]);
+     saveCount=(await calls("save_config")).length;
+     await dragBefore("session-list","sort-5","sort-1");
+     assert.equal((await calls("save_config")).length,saveCount,"session drag cannot cross activity sections");
+     await dragBefore("session-list","sort-3","sort-1");
+     await waitForOrder("profiles",["sort-5","sort-3","sort-1","sort-2","sort-4"]);
+     assert.equal(await sortItem("session-list","sort-5").locator(".session-list-item").getAttribute("aria-current"),"true");
+
+     await page.goto(origin+"/detached.html");
      await page.waitForFunction(()=>document.getElementById("detached-name").textContent==="独立连接");
      assert.equal(await page.evaluate(()=>!document.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true}))),true,"detached view suppresses the context menu");
     assert.equal(await page.locator("#detached-status").textContent(),"正在连接");
