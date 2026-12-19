@@ -10,7 +10,8 @@ pub struct Bounds {
     pub height: u32,
 }
 
-#[derive(serde::Serialize, Clone, Copy)]
+#[derive(serde::Deserialize, serde::Serialize, Clone, Copy)]
+#[serde(deny_unknown_fields)]
 pub struct DesktopSize {
     pub width: u32,
     pub height: u32,
@@ -41,6 +42,12 @@ unsafe extern "C" {
         password: *const u16,
         desktop_width: i32,
         desktop_height: i32,
+        color_depth: u8,
+        scale_percent: u16,
+        redirect_clipboard: bool,
+        redirect_drives: bool,
+        redirect_printers: bool,
+        redirect_smart_cards: bool,
         host: *mut *mut c_void,
         stage: *mut *const u8,
     ) -> i32;
@@ -141,6 +148,7 @@ pub fn connect(
     }
     let mut host = std::ptr::null_mut();
     let mut stage = std::ptr::null();
+    let advanced = &profile.advanced;
     let code = unsafe {
         rdp_host_create(
             parent,
@@ -155,8 +163,14 @@ pub fn connect(
             password
                 .as_ref()
                 .map_or(std::ptr::null(), |value| value.as_ptr()),
-            i32::from(profile.width.unwrap_or(width.clamp(200, 8192) as u16)),
-            i32::from(profile.height.unwrap_or(height.clamp(200, 8192) as u16)),
+            i32::from(profile.width.unwrap_or(1366)),
+            i32::from(profile.height.unwrap_or(768)),
+            advanced.color_depth,
+            advanced.scale_percent,
+            advanced.redirect_clipboard,
+            advanced.redirect_drives,
+            advanced.redirect_printers,
+            advanced.redirect_smart_cards,
             &mut host,
             &mut stage,
         )
@@ -520,12 +534,9 @@ pub fn reconnect(
     id: &str,
     display_parent: isize,
     bounds: Bounds,
+    desktop_size: DesktopSize,
 ) -> Result<DesktopSize, String> {
-    let (width, height) = dimensions(bounds)?;
-    let size = DesktopSize {
-        width: width.clamp(200, 8192) as u32,
-        height: height.clamp(200, 8192) as u32,
-    };
+    dimensions(bounds)?;
     let (host, overlay) = SESSIONS.with(|sessions| {
         let sessions = sessions.borrow();
         let session = sessions
@@ -555,8 +566,15 @@ pub fn reconnect(
     }
     let mut status = -1;
     let mut stage = std::ptr::null();
-    let code =
-        unsafe { rdp_host_reconnect(host, size.width, size.height, &mut status, &mut stage) };
+    let code = unsafe {
+        rdp_host_reconnect(
+            host,
+            desktop_size.width,
+            desktop_size.height,
+            &mut status,
+            &mut stage,
+        )
+    };
     if code < 0 {
         let label = if stage.is_null() {
             "reconnect"
@@ -570,7 +588,7 @@ pub fn reconnect(
         return Err(error(label, code));
     }
     match status {
-        0 => Ok(size),
+        0 => Ok(desktop_size),
         -2 => Err("RDP session is connecting or transitioning; wait before reconnecting".into()),
         _ => Err(format!(
             "RDP control returned an unknown reconnect status ({status})"

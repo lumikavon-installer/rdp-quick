@@ -410,6 +410,7 @@ kbd,
   color: white;
 }
 #profiles.list {
+  container-type: inline-size;
   display: grid;
   gap: 8px;
 }
@@ -472,6 +473,7 @@ kbd,
   width: 100%;
 }
 .grid .profile-actions {
+  flex-wrap: wrap;
   width: 100%;
   margin-top: 5px;
 }
@@ -574,6 +576,9 @@ kbd,
 .session-list-empty {
   margin: 4px 8px;
 }
+.session-list-address {
+  overflow-wrap: anywhere;
+}
 .session-dot {
   width: 8px;
   height: 8px;
@@ -585,6 +590,7 @@ kbd,
   background: #6ed8a2;
 }
 .session-workspace {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -600,6 +606,38 @@ kbd,
   min-width: 0;
   flex: none;
 }
+.session-toolbar > button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.session-summary,
+.session-display {
+  display: flex;
+  align-items: center;
+  gap: inherit;
+  min-width: 0;
+}
+.session-summary {
+  flex: 1;
+}
+.session-display {
+  justify-content: flex-end;
+  white-space: nowrap;
+}
+#session-status {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.session-display .desktop-resolution {
+  flex: none;
+}
+.session-ssh-action {
+  display: inline-flex;
+}
+.session-ssh-action:has(> [hidden]) {
+  display: none;
+}
 .session-tabs {
   display: flex;
   gap: 4px;
@@ -607,18 +645,47 @@ kbd,
   min-width: 0;
   overflow: auto;
 }
-.session-tab {
+.session-tab-row {
+  display: flex;
   flex: 0 0 auto;
+  border-radius: 6px;
+  background: #1c2b3d;
+}
+.session-tab-row:has(.session-tab[aria-selected="true"]) {
+  background: #294b69;
+}
+.session-tab {
   max-width: 180px;
+  padding-block: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  background: #1c2b3d;
+  border-radius: 6px 0 0 6px;
+  background: transparent;
   color: var(--sub);
 }
 .session-tab[aria-selected="true"] {
-  background: #294b69;
   color: #e3f5ff;
+}
+.session-tab-close {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  padding: 0;
+  border-radius: 0 6px 6px 0;
+  background: transparent;
+  color: var(--sub);
+}
+.session-tab-close:hover:not(:disabled) {
+  background: #70454c;
+  color: var(--ink);
+}
+.session-tab-close .icon {
+  width: 14px;
+  height: 14px;
+}
+.session-tab-row button:focus-visible {
+  outline-offset: -2px;
 }
 .embedded-surface {
   position: relative;
@@ -661,6 +728,12 @@ kbd,
   height: 36px;
   padding: 0;
   background: #243e59;
+}
+.fullscreen-progress {
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--ink);
 }
 .fullscreen-menu {
   display: grid;
@@ -706,6 +779,12 @@ dialog {
 dialog::backdrop {
   background: #050a10b8;
 }
+#rdp-resolution-dialog {
+  width: min(340px, calc(100vw - 30px));
+}
+#rdp-resolution-apply {
+  justify-self: start;
+}
 .dialog-head {
   align-items: flex-start;
   margin-bottom: 16px;
@@ -730,6 +809,33 @@ dialog h3 {
 }
 .fields {
   margin-top: 12px;
+}
+.profile-options {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.profile-options legend,
+#ssh-settings summary {
+  font-size: 13px;
+  font-weight: 700;
+}
+.profile-options legend {
+  margin-bottom: 6px;
+  padding: 0;
+}
+#ssh-settings summary {
+  cursor: pointer;
+}
+#ssh-settings .profile-options {
+  margin-top: 6px;
+}
+#resolution-hint,
+#ssh-credential-hint {
+  margin: 0;
 }
 #credential-hint {
   margin: 5px 0;
@@ -812,6 +918,36 @@ input[readonly] {
   gap: 12px;
   padding: 4px 0;
 }
+@container (max-width: 360px) {
+  .list .profile {
+    flex-wrap: wrap;
+  }
+  .list .profile-actions {
+    width: 100%;
+  }
+}
+@container (max-width: 560px) {
+  .session-workspace .session-toolbar {
+    flex-wrap: wrap;
+  }
+  .session-summary {
+    flex-basis: 100%;
+    height: 42px;
+    order: 1;
+  }
+  .session-tabs {
+    scrollbar-width: thin;
+  }
+  .session-display {
+    flex: 0 0 min(205px, 63%);
+  }
+  .session-ssh-action {
+    flex: 0 0 34px;
+  }
+  .session-ssh-action:has(> [hidden]) {
+    display: inline-flex;
+  }
+}
 @media (max-width: 800px) {
   .workspace {
     padding: 22px 18px;
@@ -841,13 +977,6 @@ input[readonly] {
   .session-list-item {
     gap: 5px;
     padding-inline: 4px;
-  }
-  .session-toolbar {
-    flex-wrap: wrap;
-  }
-  .session-tabs {
-    flex-basis: 100%;
-    order: 1;
   }
   .sidebar {
     padding: 14px 5px;

@@ -54,9 +54,22 @@ struct PortableAdvanced {
     av1: bool,
     font_antialias: bool,
     audio_capture: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redirect_clipboard: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redirect_printers: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redirect_smart_cards: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redirect_drives: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scale_percent: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    color_depth: Option<u8>,
 }
 
 fn export(config: &Config) -> Result<Value, String> {
+    let defaults = Advanced::default();
     let portable = PortableConfig {
         groups: config
             .groups
@@ -92,6 +105,21 @@ fn export(config: &Config) -> Result<Value, String> {
                     av1: profile.advanced.av1,
                     font_antialias: profile.advanced.font_antialias,
                     audio_capture: profile.advanced.audio_capture,
+                    redirect_clipboard: (profile.advanced.redirect_clipboard
+                        != defaults.redirect_clipboard)
+                        .then_some(profile.advanced.redirect_clipboard),
+                    redirect_printers: (profile.advanced.redirect_printers
+                        != defaults.redirect_printers)
+                        .then_some(profile.advanced.redirect_printers),
+                    redirect_smart_cards: (profile.advanced.redirect_smart_cards
+                        != defaults.redirect_smart_cards)
+                        .then_some(profile.advanced.redirect_smart_cards),
+                    redirect_drives: (profile.advanced.redirect_drives != defaults.redirect_drives)
+                        .then_some(profile.advanced.redirect_drives),
+                    scale_percent: (profile.advanced.scale_percent != defaults.scale_percent)
+                        .then_some(profile.advanced.scale_percent),
+                    color_depth: (profile.advanced.color_depth != defaults.color_depth)
+                        .then_some(profile.advanced.color_depth),
                 },
             })
             .collect(),
@@ -106,6 +134,7 @@ fn merge(config: &Config, value: Value, expected_sha256: &str) -> Result<Config,
         return Err("SYNC_LOCAL_CHANGED".into());
     }
     let portable: PortableConfig = serde_json::from_value(value).map_err(|_| "SYNC_CONFIG")?;
+    let defaults = Advanced::default();
     let mut merged = config.clone();
     merged.groups = portable
         .groups
@@ -141,6 +170,27 @@ fn merge(config: &Config, value: Value, expected_sha256: &str) -> Result<Config,
                 av1: profile.advanced.av1,
                 font_antialias: profile.advanced.font_antialias,
                 audio_capture: profile.advanced.audio_capture,
+                redirect_clipboard: profile
+                    .advanced
+                    .redirect_clipboard
+                    .unwrap_or(defaults.redirect_clipboard),
+                redirect_printers: profile
+                    .advanced
+                    .redirect_printers
+                    .unwrap_or(defaults.redirect_printers),
+                redirect_smart_cards: profile
+                    .advanced
+                    .redirect_smart_cards
+                    .unwrap_or(defaults.redirect_smart_cards),
+                redirect_drives: profile
+                    .advanced
+                    .redirect_drives
+                    .unwrap_or(defaults.redirect_drives),
+                scale_percent: profile
+                    .advanced
+                    .scale_percent
+                    .unwrap_or(defaults.scale_percent),
+                color_depth: profile.advanced.color_depth.unwrap_or(defaults.color_depth),
             },
         })
         .collect();
@@ -280,7 +330,11 @@ mod tests {
 
     #[test]
     fn portable_config_preserves_local_fields_and_rejects_stale_edits() {
-        let mut config = Config::default();
+        let mut config = Config {
+            default_width: 1600,
+            default_height: 900,
+            ..Config::default()
+        };
         config.close_to_tray = false;
         config.minimize_to_tray = true;
         config.silent_start = false;
@@ -299,6 +353,7 @@ mod tests {
         assert!(merged.minimize_to_tray);
         assert!(!merged.silent_start);
         assert_eq!(merged.open_shortcut, "Ctrl+Shift+K");
+        assert_eq!((merged.default_width, merged.default_height), (1600, 900));
         assert_eq!(export(&merged).unwrap(), incoming);
         assert!(
             matches!(merge(&merged, original, &digest), Err(error) if error == "SYNC_LOCAL_CHANGED")
@@ -331,11 +386,37 @@ mod tests {
             .unwrap(),
         );
         let value = export(&config).unwrap();
-        let digest = ai_config_sync::digest(&value).unwrap();
         assert_eq!(
-            export(&merge(&config, value.clone(), &digest).unwrap()).unwrap(),
-            value
+            value["profiles"][0]["advanced"],
+            json!({
+                "terminal": false, "show_after_login": false, "true_color": false,
+                "lan_profile": false, "throughput_optimized": false, "avc444": false,
+                "av1": false, "font_antialias": false, "audio_capture": true
+            })
         );
+        let digest = ai_config_sync::digest(&value).unwrap();
+        let merged = merge(&config, value.clone(), &digest).unwrap();
+        let options = &merged.profiles[0].advanced;
+        assert!(options.redirect_clipboard && options.redirect_drives);
+        assert!(!options.redirect_printers && !options.redirect_smart_cards);
+        assert_eq!((options.scale_percent, options.color_depth), (100, 32));
+        assert_eq!(export(&merged).unwrap(), value);
+
+        let mut custom = value.clone();
+        let options = custom["profiles"][0]["advanced"].as_object_mut().unwrap();
+        options.extend([
+            ("redirect_clipboard".into(), json!(false)),
+            ("redirect_printers".into(), json!(true)),
+            ("redirect_smart_cards".into(), json!(true)),
+            ("redirect_drives".into(), json!(false)),
+            ("scale_percent".into(), json!(175)),
+            ("color_depth".into(), json!(24)),
+        ]);
+        let merged = merge(&config, custom.clone(), &digest)
+            .unwrap()
+            .checked()
+            .unwrap();
+        assert_eq!(export(&merged).unwrap(), custom);
         let mut unknown_profile = value.clone();
         unknown_profile["profiles"][0]["unexpected"] = json!("secret");
         assert!(merge(&config, unknown_profile, &digest).is_err());

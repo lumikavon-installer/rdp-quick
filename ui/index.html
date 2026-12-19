@@ -6,6 +6,7 @@
     <title>RDP快速连接</title>
     <link rel="stylesheet" href="style.css" />
     <link rel="stylesheet" href="tools.css" />
+    <script defer src="resolution.js"></script>
     <script defer src="app.js"></script>
     <script defer src="tools.js"></script>
   </head>
@@ -65,8 +66,20 @@
         <line x1="8" y1="21" x2="16" y2="21" />
         <line x1="8" y1="11" x2="16" y2="11" />
       </symbol>
+      <symbol id="icon-mstsc" viewBox="0 0 24 24">
+        <rect x="3" y="4" width="18" height="13" rx="2" />
+        <path d="M12 17v4m-4 0h8M9 13l6-6m-4 0h4v4" />
+      </symbol>
+      <symbol id="icon-ssh" viewBox="0 0 24 24">
+        <rect x="3" y="4" width="18" height="16" rx="2" />
+        <path d="m7 8 3 3-3 3m6 0h4" />
+      </symbol>
       <symbol id="icon-fullscreen" viewBox="0 0 24 24">
         <path d="M4 9V4h5m6 0h5v5M4 15v5h5m6 0h5v-5" />
+      </symbol>
+      <symbol id="icon-resolution" viewBox="0 0 24 24">
+        <rect x="3" y="5" width="18" height="14" rx="2" />
+        <path d="M8 10h8m-8 4h8M10 8v4m4 0v4" />
       </symbol>
       <symbol id="icon-detach" viewBox="0 0 24 24">
         <rect x="3" y="7" width="14" height="14" rx="2" />
@@ -255,19 +268,34 @@
           <button id="back-connections" class="soft" type="button">
             连接列表
           </button>
-          <div
-            id="session-tabs"
-            class="session-tabs"
-            role="tablist"
-            aria-label="远程会话"
-          ></div>
-          <span id="session-status" class="muted" role="status"></span
-          ><span
-            id="session-resolution"
-            class="muted desktop-resolution"
-            title="远程桌面分辨率"
-            hidden
-          ></span
+          <div class="session-summary">
+            <div
+              id="session-tabs"
+              class="session-tabs"
+              role="tablist"
+              aria-label="远程会话"
+            ></div>
+            <div class="session-display">
+              <span id="session-status" class="muted" role="status"></span>
+              <span
+                id="session-resolution"
+                class="muted desktop-resolution"
+                title="远程桌面分辨率"
+                hidden
+              ></span>
+            </div>
+          </div>
+          <button
+            id="session-resolution-picker"
+            class="soft icon-button"
+            type="button"
+            title="切换分辨率"
+            aria-label="切换分辨率"
+            aria-haspopup="dialog"
+            aria-controls="rdp-resolution-dialog"
+            disabled
+          >
+            <svg class="icon" aria-hidden="true"><use href="#icon-resolution" /></svg></button
           ><button
             id="reconnect-session"
             class="soft icon-button"
@@ -285,11 +313,34 @@
             title="在独立窗口中打开"
             aria-label="在独立窗口中打开"
           >
-            <svg class="icon" aria-hidden="true">
-              <use href="#icon-detach" />
-            </svg></button
-          ><button
-            id="fullscreen-session"
+             <svg class="icon" aria-hidden="true">
+               <use href="#icon-detach" />
+             </svg></button
+           ><button
+             id="session-open-mstsc"
+             class="soft icon-button"
+             type="button"
+             title="使用 MSTSC 打开"
+             aria-label="使用 MSTSC 打开"
+           >
+             <svg class="icon" aria-hidden="true">
+               <use href="#icon-mstsc" />
+              </svg></button
+            ><span class="session-ssh-action">
+              <button
+                id="session-open-ssh"
+                class="soft icon-button"
+                type="button"
+                title="SSH 连接"
+                aria-label="SSH 连接"
+                hidden
+              >
+                <svg class="icon" aria-hidden="true">
+                  <use href="#icon-ssh" />
+                </svg>
+              </button>
+            </span><button
+             id="fullscreen-session"
             class="soft icon-button"
             type="button"
             title="全屏"
@@ -326,6 +377,7 @@
       >
         ☰
       </button>
+      <span id="fullscreen-resolution-progress" class="fullscreen-progress" role="status" hidden></span>
       <div id="fullscreen-menu" class="fullscreen-menu" hidden>
         <output
           id="fullscreen-resolution"
@@ -335,11 +387,38 @@
         ></output>
         <button id="fullscreen-previous" type="button">上一个</button>
         <button id="fullscreen-next" type="button">下一个</button>
+        <button id="fullscreen-resolution-picker" type="button" aria-haspopup="dialog" aria-controls="rdp-resolution-dialog" disabled>切换分辨率</button>
         <button id="fullscreen-reconnect" type="button">重新连接</button>
         <button id="fullscreen-detach" type="button">独立窗口</button>
         <button id="fullscreen-exit" type="button">退出全屏</button>
       </div>
     </div>
+    <dialog id="rdp-resolution-dialog" aria-labelledby="rdp-resolution-title">
+      <div class="dialog-head">
+        <h2 id="rdp-resolution-title">切换分辨率</h2>
+        <button id="rdp-resolution-cancel" class="soft" type="button">取消</button>
+      </div>
+      <label for="rdp-resolution-options">远程桌面分辨率</label>
+      <select id="rdp-resolution-options" autofocus>
+        <option value="" selected disabled>选择分辨率</option>
+        <option value="fit">适应窗口</option>
+        <option value="1024x768">1024 × 768</option>
+        <option value="1280x720">1280 × 720</option>
+        <option value="1366x768">1366 × 768</option>
+        <option value="1600x900">1600 × 900</option>
+        <option value="1920x1080">1920 × 1080</option>
+        <option value="2560x1440">2560 × 1440</option>
+        <option value="3840x2160">3840 × 2160</option>
+        <option value="custom">自定义</option>
+      </select>
+      <form class="fields" hidden>
+        <div class="row">
+          <label>宽度（像素）<input id="rdp-resolution-width" type="number" min="200" max="8192" step="1" required /></label>
+          <label>高度（像素）<input id="rdp-resolution-height" type="number" min="200" max="8192" step="1" required /></label>
+        </div>
+        <button id="rdp-resolution-apply" type="submit">应用并重新连接</button>
+      </form>
+    </dialog>
     <dialog id="editor-dialog" aria-labelledby="editor-title">
       <form id="editor">
         <div class="dialog-head">
@@ -414,28 +493,84 @@
               删除已保存的密码</label
             >
           </div>
-          <div class="row">
-            <label
-              >宽度（可选）<input
-                name="width"
-                type="number"
-                min="1"
-                max="8192"
-                placeholder="自动" /></label
-            ><label
-              >高度（可选）<input
-                name="height"
-                type="number"
-                min="1"
-                max="8192"
-                placeholder="自动"
-            /></label>
-          </div>
           <label
             >分组<select name="group_id">
               <option value="">未分组</option>
             </select></label
           >
+          <fieldset class="profile-options">
+            <legend>远程桌面显示</legend>
+            <div class="row">
+              <label>
+                宽度（像素）
+                <input name="width" type="number" min="1" max="8192"
+                  aria-describedby="resolution-hint" />
+              </label>
+              <label>
+                高度（像素）
+                <input name="height" type="number" min="1" max="8192"
+                  aria-describedby="resolution-hint" />
+              </label>
+            </div>
+            <p id="resolution-hint" class="muted"></p>
+            <div class="row">
+              <label>
+                缩放比例（%）
+                <input name="scale_percent" type="number" min="100" max="500" value="100" required />
+              </label>
+              <label>
+                色深
+                <select name="color_depth">
+                  <option value="15">15 位</option>
+                  <option value="16" selected>16 位</option>
+                  <option value="24">24 位</option>
+                  <option value="32">32 位</option>
+                </select>
+              </label>
+            </div>
+          </fieldset>
+          <fieldset class="profile-options">
+            <legend>本地资源重定向</legend>
+            <div class="checks">
+              <label><input name="redirect_clipboard" type="checkbox" checked />剪贴板</label>
+              <label><input name="redirect_drives" type="checkbox" checked />所有驱动器</label>
+              <label><input name="redirect_printers" type="checkbox" />打印机</label>
+              <label><input name="redirect_smart_cards" type="checkbox" />智能卡</label>
+            </div>
+          </fieldset>
+          <details id="ssh-settings">
+            <summary>SSH 连接</summary>
+            <fieldset class="profile-options" aria-label="SSH 连接">
+              <div class="row address">
+                <label>
+                  SSH 用户名（可选）
+                  <input name="ssh_username" maxlength="128" autocomplete="off"
+                    placeholder="留空时沿用 RDP 用户名" />
+                </label>
+                <label>
+                  SSH 端口
+                  <input name="ssh_port" type="number" min="1" max="65535" value="22" required />
+                </label>
+              </div>
+              <label>
+                SSH 私钥路径（可选）
+                <input name="ssh_identity_file" maxlength="1024" autocomplete="off" />
+              </label>
+              <label>
+                OpenSSH 用户证书路径（可选）
+                <input name="ssh_certificate_file" maxlength="1024" autocomplete="off" />
+              </label>
+              <label>
+                SSH 密码（可选）
+                <input name="ssh_password" type="password" maxlength="512" autocomplete="new-password"
+                  aria-describedby="ssh-credential-hint" />
+              </label>
+              <p id="ssh-credential-hint" class="muted"></p>
+              <label id="forget-ssh-credential-label" class="setting" hidden>
+                <input name="forget_ssh_credential" type="checkbox" />删除已保存的 SSH 密码
+              </label>
+            </fieldset>
+          </details>
         </div>
         <div class="actions">
           <button id="connect" type="submit">连接</button
@@ -524,6 +659,21 @@
             ><input id="minimize-to-tray" type="checkbox" />
             最小化时隐藏到托盘</label
           >
+          <form id="default-resolution-form" class="profile-options">
+            <div class="row">
+              <label for="default-width">
+                默认宽度（像素）
+                <input id="default-width" type="number" min="200" max="8192" required />
+              </label>
+              <label for="default-height">
+                默认高度（像素）
+                <input id="default-height" type="number" min="200" max="8192" required />
+              </label>
+            </div>
+            <button id="save-default-resolution" type="submit" class="soft">
+              保存默认分辨率
+            </button>
+          </form>
         </section>
         <section
           id="settings-panel-shortcuts"

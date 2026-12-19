@@ -1,8 +1,13 @@
-use crate::{Bounds, activex, embedded_parent, remove_context_menu, show, valid_id, valid_text};
+use crate::{
+    AppState, Bounds, Config, activex, commit_config, embedded_parent, remove_context_menu, show,
+    sync, valid_id, valid_text,
+};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 const DETACHED_PREFIX: &str = "rdp-session-";
+const MIN_DESKTOP_SIZE: u32 = 200;
+const MAX_DESKTOP_SIZE: u32 = 8192;
 
 pub fn detached_id(label: &str) -> Option<&str> {
     label
@@ -229,16 +234,94 @@ fn requested_session<'a>(
     }
 }
 
+fn owns_presentation(window: &WebviewWindow, parent: isize, session: &str) -> Result<bool, String> {
+    Ok(activex::presentation_parent(parent, session)? == embedded_parent(window)?)
+}
+
+fn validate_desktop_size(size: activex::DesktopSize) -> Result<activex::DesktopSize, String> {
+    let range = MIN_DESKTOP_SIZE..=MAX_DESKTOP_SIZE;
+    if range.contains(&size.width) && range.contains(&size.height) {
+        Ok(size)
+    } else {
+        Err("远程桌面分辨率的宽度和高度必须在 200 到 8192 像素之间。".into())
+    }
+}
+
+fn reconnect_size(
+    bounds: Bounds,
+    desktop_size: Option<activex::DesktopSize>,
+) -> Result<activex::DesktopSize, String> {
+    match desktop_size {
+        Some(size) => validate_desktop_size(size),
+        None => Ok(activex::DesktopSize {
+            width: bounds.width.clamp(MIN_DESKTOP_SIZE, MAX_DESKTOP_SIZE),
+            height: bounds.height.clamp(MIN_DESKTOP_SIZE, MAX_DESKTOP_SIZE),
+        }),
+    }
+}
+
 #[tauri::command]
 pub fn rdp_reconnect(
     window: WebviewWindow,
     id: Option<String>,
     bounds: Bounds,
+    desktop_size: Option<activex::DesktopSize>,
 ) -> Result<activex::DesktopSize, String> {
     let session = requested_session(&window, id.as_deref())?;
     let parent = embedded_parent(&main_window(window.app_handle())?)?;
     let bounds = clip_to_client(&window, Some(bounds))?.ok_or("远程桌面区域不可用。")?;
-    activex::reconnect(parent, session, embedded_parent(&window)?, bounds)
+    let desktop_size = reconnect_size(bounds, desktop_size)?;
+    activex::reconnect(
+        parent,
+        session,
+        embedded_parent(&window)?,
+        bounds,
+        desktop_size,
+    )
+}
+
+fn config_with_saved_resolution(
+    current: &Config,
+    session: &str,
+    width: u16,
+    height: u16,
+) -> Option<Config> {
+    let dimensions = (Some(width), Some(height));
+    let index = current.profiles.iter().position(|profile| {
+        profile.id == session && (profile.width, profile.height) != dimensions
+    })?;
+    let mut config = current.clone();
+    let profile = &mut config.profiles[index];
+    (profile.width, profile.height) = dimensions;
+    Some(config)
+}
+
+#[tauri::command]
+pub fn rdp_save_resolution(
+    window: WebviewWindow,
+    id: Option<String>,
+    desktop_size: activex::DesktopSize,
+    state: State<AppState>,
+) -> Result<(), String> {
+    let session = requested_session(&window, id.as_deref())?;
+    let app = window.app_handle();
+    let parent = embedded_parent(&main_window(app)?)?;
+    if !owns_presentation(&window, parent, session)? {
+        return Err("此窗口只能保存自己的会话分辨率。".into());
+    }
+    let size = validate_desktop_size(desktop_size)?;
+    {
+        let mut current = state.config.lock().map_err(|_| "配置暂不可用。")?;
+        let Some(config) =
+            config_with_saved_resolution(&current, session, size.width as u16, size.height as u16)
+        else {
+            return Ok(());
+        };
+        commit_config(app, &state, &mut current, config, Vec::new())?;
+    }
+    sync::local_changed(app);
+    let _ = app.emit("rdp-config-updated", ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -248,7 +331,7 @@ pub fn rdp_desktop_size(
 ) -> Result<Option<activex::DesktopSize>, String> {
     let session = requested_session(&window, id.as_deref())?;
     let parent = embedded_parent(&main_window(window.app_handle())?)?;
-    if activex::presentation_parent(parent, session)? != embedded_parent(&window)?
+    if !owns_presentation(&window, parent, session)?
         || activex::connection_state(parent, session)? != "connected"
     {
         return Ok(None);
@@ -279,5 +362,72 @@ mod viewport_tests {
         };
         let result = client_bounds(bounds, 2560, 1600).unwrap();
         assert_eq!((result.width, result.height), (2560, 1600));
+    }
+
+    #[test]
+    fn reconnect_uses_explicit_dimensions_or_clipped_viewport() {
+        let bounds = Bounds {
+            x: 20,
+            y: 10,
+            width: 1600,
+            height: 1200,
+        };
+        let bounds = client_bounds(bounds, 1300, 730).unwrap();
+        let automatic = reconnect_size(bounds, None).unwrap();
+        assert_eq!((automatic.width, automatic.height), (1280, 720));
+
+        let explicit = activex::DesktopSize {
+            width: 3840,
+            height: 2160,
+        };
+        let requested = reconnect_size(bounds, Some(explicit)).unwrap();
+        assert_eq!((requested.width, requested.height), (3840, 2160));
+    }
+
+    #[test]
+    fn reconnect_clamps_viewport_dimensions_and_validates_explicit_dimensions() {
+        let bounds = Bounds {
+            x: 0,
+            y: 0,
+            width: 199,
+            height: 8193,
+        };
+        let automatic = reconnect_size(bounds, None).unwrap();
+        assert_eq!((automatic.width, automatic.height), (200, 8192));
+
+        let explicit = activex::DesktopSize {
+            width: 8192,
+            height: 200,
+        };
+        let requested = reconnect_size(bounds, Some(explicit)).unwrap();
+        assert_eq!((requested.width, requested.height), (8192, 200));
+
+        for (width, height) in [(199, 720), (8193, 720), (1280, 199), (1280, 8193)] {
+            let explicit = activex::DesktopSize { width, height };
+            assert!(reconnect_size(bounds, Some(explicit)).is_err());
+        }
+    }
+
+    #[test]
+    fn saves_resolution_only_for_the_matching_saved_profile() {
+        let mut current: Config = serde_json::from_value(serde_json::json!({
+            "profiles": [{
+                "id": "office", "name": "Office", "host": "office.example", "port": 3389,
+                "user": "operator", "domain": "work", "width": null, "height": 768,
+                "fullscreen": false, "multimon": false, "engine": "activex", "advanced": {}
+            }]
+        }))
+        .unwrap();
+        let mut other = current.profiles[0].clone();
+        other.id = "other".into();
+        current.profiles.push(other);
+
+        let updated = config_with_saved_resolution(&current, "office", 1600, 900).unwrap();
+        let mut expected = serde_json::to_value(&current).unwrap();
+        expected["profiles"][0]["width"] = 1600.into();
+        expected["profiles"][0]["height"] = 900.into();
+        assert_eq!(serde_json::to_value(&updated).unwrap(), expected);
+        assert!(config_with_saved_resolution(&updated, "office", 1600, 900).is_none());
+        assert!(config_with_saved_resolution(&current, "transient", 1600, 900).is_none());
     }
 }

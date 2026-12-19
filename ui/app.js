@@ -4,8 +4,21 @@ const api = window.__TAURI__,
   invoke = api?.core?.invoke,
   form = $("editor"),
   fields = form.elements;
+const advancedDefaults = {
+  redirect_clipboard: true,
+  redirect_drives: true,
+  redirect_printers: false,
+  redirect_smart_cards: false,
+  scale_percent: 100,
+  color_depth: 32,
+};
+const newProfileAdvancedDefaults = { ...advancedDefaults, color_depth: 16 };
+const defaultResolution = { default_width: 1366, default_height: 768 };
+const sshDefaults = { port: 22, username: "", identity_file: "", certificate_file: "" };
 let config = {
+  ...defaultResolution,
   profiles: [],
+  ssh_profiles: {},
   groups: [],
   default_id: null,
   close_to_tray: true,
@@ -18,6 +31,7 @@ let config = {
 };
 let configRevision = null;
 let active = null,
+  editorProfileSnapshot = null,
   selectedGroup = "all",
   dirty = false,
   saving = false,
@@ -28,6 +42,7 @@ let active = null,
   queuedConnection = null,
   groupEdit = null,
   savedPasswordIds = new Set(),
+  savedSshPasswordIds = new Set(),
   workspaceReady = false,
   workspaceQueue = Promise.resolve(),
   restoreRunning = false,
@@ -48,6 +63,7 @@ let sessions = [],
   syncPolling = false;
 let batchSelecting = false;
 const batchSelection = new Set();
+const closingSessions = new Set();
 function make(tag, text, className) {
   const element = document.createElement(tag);
   if (text) element.textContent = text;
@@ -73,7 +89,10 @@ function normalize(value) {
     ...config,
     ...value,
     profiles: value.profiles ?? [],
+    ssh_profiles: value.ssh_profiles ?? {},
     groups: value.groups ?? [],
+    default_width: value.default_width ?? defaultResolution.default_width,
+    default_height: value.default_height ?? defaultResolution.default_height,
     open_shortcut: value.open_shortcut || "Alt+Shift+R",
     view_mode: value.view_mode === "grid" ? "grid" : "list",
     sidebar_width: Number.isFinite(value.sidebar_width)
@@ -130,6 +149,7 @@ function shouldPresent() {
         session.id === currentSession &&
         session.live &&
         !session.detached &&
+        !closingSessions.has(session.id) &&
         session.state !== "disconnected",
     ) &&
     !dialogOpening &&
@@ -385,17 +405,37 @@ function groupName() {
       ? "未分组"
       : (config.groups.find((g) => g.id === selectedGroup)?.name ?? "全部连接");
 }
+function matchesSelectedGroup(profile) {
+  return selectedGroup === "all" ||
+    (profile.group_id || "ungrouped") === selectedGroup;
+}
+function profileEndpoint(profile) {
+  const host = profile.host.includes(":") && !profile.host.startsWith("[")
+    ? `[${profile.host}]`
+    : profile.host;
+  return `${host}:${profile.port}`;
+}
+async function openMstsc(profile) {
+  try {
+    await invoke("open_mstsc", { profile });
+    announce("已启动 Windows 远程桌面连接。");
+  } catch (error) {
+    announce(error, true);
+  }
+}
+async function openSsh(id) {
+  try {
+    await invoke("open_ssh", { id });
+    announce("已打开 SSH 终端。");
+  } catch (error) {
+    announce(error, true);
+  }
+}
 function renderProfiles() {
   const list = $("profiles");
   list.replaceChildren();
   list.className = config.view_mode;
-  const profiles = config.profiles.filter(
-    (p) =>
-      selectedGroup === "all" ||
-      (selectedGroup === "ungrouped"
-        ? !p.group_id
-        : p.group_id === selectedGroup),
-  );
+  const profiles = config.profiles.filter(matchesSelectedGroup);
   const visibleIds = new Set(profiles.map((profile) => profile.id));
   for (const id of batchSelection) if (!visibleIds.has(id)) batchSelection.delete(id);
   $("batch-controls").hidden = !batchSelecting;
@@ -432,26 +472,37 @@ function renderProfiles() {
       actions = make("div", null, "profile-actions");
     title.append(make("strong", p.name));
     if (p.id === config.default_id) title.append(make("span", "默认", "pill"));
-    info.append(title, make("span", `${p.host}:${p.port}`, "profile-address"));
+    info.append(title, make("span", profileEndpoint(p), "profile-address"));
     const connectButton = make("button", null, "profile-connect icon-button"),
+      mstscButton = make("button", null, "soft icon-button"),
+      sshButton = make("button", null, "soft icon-button"),
       edit = make("button", null, "soft icon-button"),
       remove = make("button", null, "danger icon-button");
-    connectButton.type = edit.type = remove.type = "button";
+    connectButton.type = mstscButton.type = sshButton.type = edit.type = remove.type = "button";
     connectButton.title = "连接";
+    mstscButton.title = "使用 MSTSC 打开";
+    sshButton.title = "SSH 连接";
     edit.title = "编辑";
     connectButton.setAttribute("aria-label", `连接 ${p.name}`);
+    mstscButton.setAttribute("aria-label", `${mstscButton.title} ${p.name}`);
+    sshButton.setAttribute("aria-label", `${sshButton.title} ${p.name}`);
     edit.setAttribute("aria-label", `编辑 ${p.name}`);
     remove.title = "删除";
     remove.setAttribute("aria-label", `删除 ${p.name}`);
     connectButton.append(actionIcon("connect"));
+    mstscButton.append(actionIcon("mstsc"));
+    sshButton.append(actionIcon("ssh"));
     edit.append(actionIcon("edit"));
     remove.append(actionIcon("delete"));
     connectButton.disabled = !platform || connecting;
+    mstscButton.disabled = sshButton.disabled = !platform;
     edit.disabled = remove.disabled = !canSave || saving;
     connectButton.onclick = () => connect(p);
+    mstscButton.onclick = () => void openMstsc(p);
+    sshButton.onclick = () => void openSsh(p.id);
     edit.onclick = () => showProfile(p);
     remove.onclick = () => void deleteProfiles([p.id]);
-    actions.append(connectButton, edit, remove);
+    actions.append(connectButton, mstscButton, sshButton, edit, remove);
     if (batchSelecting) {
       const checkbox = make("input", null, "batch-checkbox");
       checkbox.type = "checkbox";
@@ -474,7 +525,7 @@ function renderProfiles() {
     list.append(card);
   }
 }
-function settings() {
+function settings(resetResolution = false) {
   for (const [id, key] of [
     ["close-to-tray", "close_to_tray"],
     ["minimize-to-tray", "minimize_to_tray"],
@@ -487,6 +538,12 @@ function settings() {
   $("open-shortcut").value = config.open_shortcut;
   for (const id of ["open-shortcut", "save-shortcut"])
     $(id).disabled = !canSave || saving || !config.panel_shortcut_enabled;
+  if (resetResolution || !$("settings-dialog").open) {
+    $("default-width").value = config.default_width;
+    $("default-height").value = config.default_height;
+  }
+  for (const id of ["default-width", "default-height", "save-default-resolution"])
+    $(id).disabled = !canSave || saving;
   $("shortcut-label").textContent = config.panel_shortcut_enabled
     ? config.open_shortcut.replaceAll("+", " + ")
     : "已停用";
@@ -504,6 +561,10 @@ function refresh() {
   $("save").disabled = !canSave || saving;
   $("connect").disabled = !platform || connecting;
   $("group-new").disabled = !canSave || saving;
+  fields.width.placeholder = config.default_width;
+  fields.height.placeholder = config.default_height;
+  $("resolution-hint").textContent =
+    `宽度和高度同时留空时，使用默认分辨率 ${config.default_width} × ${config.default_height}。`;
   settings();
 }
 function reconcileSessions() {
@@ -546,15 +607,23 @@ async function save(next, activate, credential, credentials) {
     if (configRevision !== null) args.expectedRevision = configRevision;
     if (credential) args.credential = credential;
     if (credentials) args.credentials = credentials;
-    const previousProfiles = config.profiles;
+    const previousConfig = config;
     config = normalize(await invoke("save_config", args));
     if (configRevision !== null) configRevision += 1;
-    for (const previous of previousProfiles)
-      if (!sameIdentity(previous, config.profiles.find((p) => p.id === previous.id)))
+    for (const previous of previousConfig.profiles) {
+      const current = config.profiles.find((p) => p.id === previous.id);
+      if (!sameIdentity(previous, current))
         savedPasswordIds.delete(previous.id);
+      const previousSsh = previousConfig.ssh_profiles[previous.id] ?? sshDefaults;
+      const currentSsh = config.ssh_profiles[previous.id] ?? sshDefaults;
+      if (!current || current.host !== previous.host || currentSsh.port !== previousSsh.port ||
+          (currentSsh.username || current.user) !== (previousSsh.username || previous.user))
+        savedSshPasswordIds.delete(previous.id);
+    }
     for (const edit of [...(credential ? [credential] : []), ...(credentials ?? [])]) {
-      if (edit.action === "set") savedPasswordIds.add(edit.id);
-      if (edit.action === "remove") savedPasswordIds.delete(edit.id);
+      const savedIds = edit.kind === "ssh" ? savedSshPasswordIds : savedPasswordIds;
+      if (edit.action === "set") savedIds.add(edit.id);
+      if (edit.action === "remove") savedIds.delete(edit.id);
     }
     reconcileSessions();
     if (activate !== undefined) active = activate;
@@ -623,6 +692,14 @@ for (const separator of document.querySelectorAll(".sidebar-resizer")) {
   });
   window.addEventListener("blur", () => finish(null, true));
 }
+function connectionEditSnapshot(id) {
+  return JSON.stringify([
+    config.profiles.find((profile) => profile.id === id),
+    config.ssh_profiles[id] ?? sshDefaults,
+    savedPasswordIds.has(id),
+    savedSshPasswordIds.has(id),
+  ]);
+}
 async function showProfile(profile) {
   if (
     dirty &&
@@ -630,8 +707,18 @@ async function showProfile(profile) {
     !(await confirmAction("当前有未保存的改动，仍要切换吗？"))
   )
     return;
+  if (profile) {
+    const id = profile.id;
+    profile = config.profiles.find((item) => item.id === id);
+    if (!profile) {
+      announce("此连接已删除。", true);
+      return;
+    }
+  }
   active = profile?.id ?? null;
+  editorProfileSnapshot = active ? connectionEditSnapshot(active) : null;
   form.reset();
+  $("ssh-settings").open = false;
   for (const name of [
     "name",
     "host",
@@ -643,6 +730,12 @@ async function showProfile(profile) {
   ]) {
     const fallback = { port: 3389 };
     fields[name].value = profile?.[name] ?? fallback[name] ?? "";
+  }
+  const defaults = profile ? advancedDefaults : newProfileAdvancedDefaults;
+  for (const [key, fallback] of Object.entries(defaults)) {
+    const value = profile?.advanced?.[key] ?? fallback;
+    if (typeof fallback === "boolean") fields[key].checked = value;
+    else fields[key].value = value;
   }
   fields.group_id.replaceChildren(
     new Option("未分组", ""),
@@ -656,6 +749,14 @@ async function showProfile(profile) {
     ? "已保存密码。留空可继续使用。填写新密码后，点击「连接」仅用一次。"
     : "点击「保存」可保存密码。点击「连接」仅用一次。";
   $("forget-credential-label").hidden = !hasCredential;
+  const ssh = profile && config.ssh_profiles[profile.id];
+  for (const [key, fallback] of Object.entries(sshDefaults))
+    fields[`ssh_${key}`].value = ssh?.[key] ?? fallback;
+  const hasSshCredential = Boolean(profile && savedSshPasswordIds.has(profile.id));
+  $("ssh-credential-hint").textContent = hasSshCredential
+    ? "连接目标不变时，留空可保留已保存的密码。私钥或证书优先。"
+    : "密码、私钥和证书均留空时，使用本机 SSH 默认身份。";
+  $("forget-ssh-credential-label").hidden = !hasSshCredential;
   $("editor-title").textContent = profile ? "编辑连接" : "新建连接";
   dirty = false;
   refresh();
@@ -669,8 +770,12 @@ function profile() {
     height = num("height");
   if ((width === null) !== (height === null))
     throw new Error("分辨率宽度和高度须同时填写。");
+  const savedProfile = config.profiles.find((p) => p.id === active);
+  const advanced = { ...savedProfile?.advanced };
+  for (const [key, fallback] of Object.entries(advancedDefaults))
+    advanced[key] = typeof fallback === "boolean" ? fields[key].checked : num(key);
   return {
-    ...config.profiles.find((p) => p.id === active),
+    ...savedProfile,
     id: active ?? crypto.randomUUID(),
     name: str("name"),
     host: str("host"),
@@ -683,7 +788,7 @@ function profile() {
     multimon: false,
     engine: "activex",
     group_id: str("group_id") || null,
-    advanced: {},
+    advanced,
   };
 }
 function renderSessionList() {
@@ -696,11 +801,8 @@ function renderSessionList() {
   group.value = selectedGroup;
   const search = $("session-search").value.trim().toLocaleLowerCase();
   const matches = (profile) =>
-    (selectedGroup === "all" ||
-      (selectedGroup === "ungrouped"
-        ? !profile.group_id
-        : profile.group_id === selectedGroup)) &&
-    `${profile.name} ${profile.host ?? ""}`
+    matchesSelectedGroup(profile) &&
+    `${profile.name} ${profileEndpoint(profile)}`
       .toLocaleLowerCase()
       .includes(search);
   const byId = new Map(config.profiles.map((profile) => [profile.id, profile]));
@@ -737,7 +839,7 @@ function renderSessionList() {
   list.replaceChildren();
   for (const [title, entries, online] of [
     ["活动连接", live, true],
-    ["离线连接", offline, false],
+    ["待连接", offline, false],
   ]) {
     const heading = make("div", null, "session-list-heading");
     heading.append(make("span", title), make("span", String(entries.length)));
@@ -750,7 +852,8 @@ function renderSessionList() {
         "aria-current",
         String(online && entry.id === currentSession),
       );
-      button.disabled = !platform || (connecting && !online);
+      button.disabled = !platform || closingSessions.has(entry.id) ||
+        (!online && (connecting || reconnecting));
       const details = make("span", null, "session-list-details");
       details.append(
         make("strong", profile.name),
@@ -762,9 +865,14 @@ function renderSessionList() {
               : entry.state === "connecting"
                 ? "正在连接"
                 : "已连接"
-            : "离线",
+            : "待连接",
         ),
       );
+      if (!online) {
+        const endpoint = profileEndpoint(profile);
+        details.append(make("small", endpoint, "session-list-address"));
+        button.title = endpoint;
+      }
       button.append(
         rdpIcon("group-icon"),
         details,
@@ -793,6 +901,8 @@ function renderSessionList() {
   }
 }
 async function selectSession(session) {
+  if (closingSessions.has(session.id)) return;
+  if (currentSession !== session.id) showFullscreenResolutionProgress("");
   currentSession = session.id;
   renderSessions();
   scheduleSurface();
@@ -819,22 +929,47 @@ function cycleSession(direction) {
 function renderSessions() {
   const tabs = $("session-tabs");
   tabs.replaceChildren();
+  const busy = connecting || reconnecting;
   for (const session of sessions) {
+    const closing = closingSessions.has(session.id);
+    const row = make("div", null, "session-tab-row");
+    row.setAttribute("role", "presentation");
     const tab = make("button", session.name, "session-tab");
     tab.type = "button";
+    tab.title = session.name;
+    tab.disabled = closing;
     tab.setAttribute("role", "tab");
     tab.setAttribute("aria-selected", String(session.id === currentSession));
     tab.onclick = () => void selectSession(session);
-    tabs.append(tab);
+    const close = make("button", null, "session-tab-close");
+    close.type = "button";
+    close.title = `关闭会话 ${session.name}`;
+    close.setAttribute("aria-label", close.title);
+    close.append(actionIcon("close"));
+    close.disabled = busy || closing;
+    close.onclick = () => void disconnectSession(session.id, document.activeElement === close);
+    row.append(tab, close);
+    tabs.append(row);
   }
   const session = sessions.find((item) => item.id === currentSession);
-  $("disconnect-session").disabled = !session || connecting || reconnecting;
+  const closing = closingSessions.has(currentSession);
+  $("disconnect-session").disabled = !session || busy || closing;
+  $("session-open-mstsc").disabled = !platform || !session || closing;
+  $("session-open-mstsc").onclick = () => {
+    if (session) void openMstsc(session.profile);
+  };
+  const savedProfile = session?.saved && config.profiles.find((p) => p.id === session.id);
+  const sshButton = $("session-open-ssh");
+  sshButton.hidden = !savedProfile;
+  sshButton.disabled = !platform || !savedProfile || closing;
+  sshButton.setAttribute("aria-label", savedProfile ? `SSH 连接 ${savedProfile.name}` : "SSH 连接");
+  sshButton.onclick = savedProfile ? () => void openSsh(savedProfile.id) : null;
   $("reconnect-session").disabled =
     !session ||
     session.detached ||
     session.state === "connecting" ||
-    connecting ||
-    reconnecting ||
+    busy ||
+    closing ||
     !platform;
   $("reconnect-session").title = session?.detached
     ? "请在独立窗口中重新连接"
@@ -842,14 +977,15 @@ function renderSessions() {
   $("detach-session").disabled =
     !session?.live ||
     session.state === "disconnected" ||
-    connecting ||
-    reconnecting;
-  $("reattach-session").disabled = reconnecting;
+    busy ||
+    closing;
+  $("reattach-session").disabled = reconnecting || closing;
   $("detach-session").title = session?.detached
     ? "切换到独立窗口"
     : "在独立窗口中打开";
   $("detach-session").setAttribute("aria-label", $("detach-session").title);
   $("fullscreen-reconnect").disabled = $("reconnect-session").disabled;
+  setResolutionPickerDisabled($("reconnect-session").disabled);
   $("fullscreen-detach").disabled = $("detach-session").disabled;
   $("fullscreen-detach").textContent = session?.detached
     ? "切换窗口"
@@ -864,10 +1000,15 @@ function renderSessions() {
     (!fullscreen &&
       (!session?.live || session.detached || session.state === "disconnected"));
   $("detached-actions").hidden = !session?.detached;
-  if (session?.detached)
+  if (!session) {
+    showFullscreenResolutionProgress("");
+    $("session-status").textContent = "待连接";
+    $("embedded-message").textContent = "在左侧选择要连接的远程桌面。";
+  } else if (session.detached) {
     $("embedded-message").textContent = "此会话在独立窗口中运行。";
-  $("sessions-return").hidden = !sessions.length;
-  $("sessions-return").textContent = `远程会话 (${sessions.length})`;
+  }
+  $("sessions-return").hidden = !sessions.length && !config.profiles.length;
+  $("sessions-return").textContent = sessions.length ? `远程会话 (${sessions.length})` : "远程会话";
   renderSessionList();
 }
 async function showSessionView(visible) {
@@ -903,9 +1044,9 @@ async function connectEmbedded(
   password,
   automatic = false,
   reconnect = false,
-  requestedBounds = null,
+  { requestedSize = null, rememberResolution = false } = {},
 ) {
-  if (connecting || reconnecting) return;
+  if (connecting || reconnecting || closingSessions.has(p.id)) return;
   if (automatic && (!shouldRestore() || !savedPasswordIds.has(p.id))) return;
   if (!automatic && (windowSuspended || document.hidden)) return;
   if (
@@ -914,6 +1055,10 @@ async function connectEmbedded(
   ) {
     announce("请先关闭当前弹窗。");
     return;
+  }
+  if (!automatic && !sessionVisible && !matchesSelectedGroup(p)) {
+    selectedGroup = p.group_id || "ungrouped";
+    refresh();
   }
   const existing = sessions.find((session) => session.id === p.id);
   if (
@@ -951,8 +1096,10 @@ async function connectEmbedded(
     await showSessionView(true);
   }
   if (!automatic || currentSession === p.id) {
-    $("embedded-message").textContent = "正在连接远程桌面…";
-    $("session-status").textContent = "正在连接";
+    const progress = requestedSize && formatReconnectProgress(requestedSize);
+    showFullscreenResolutionProgress(progress);
+    $("embedded-message").textContent = progress || "正在连接远程桌面…";
+    $("session-status").textContent = progress || "正在连接";
   }
   try {
     await new Promise((resolve) => requestAnimationFrame(resolve));
@@ -964,14 +1111,13 @@ async function connectEmbedded(
       const args = {
         profile: {
           ...p,
-          ...(requestedBounds && {
-            width: Math.min(8192, Math.max(200, requestedBounds.width)),
-            height: Math.min(8192, Math.max(200, requestedBounds.height)),
-          }),
+          width: p.width ?? null,
+          height: p.height ?? null,
+          ...requestedSize,
           engine: "activex",
           fullscreen: false,
           multimon: false,
-          advanced: {},
+          advanced: { ...advancedDefaults, ...p.advanced },
         },
         bounds,
       };
@@ -987,6 +1133,7 @@ async function connectEmbedded(
         detached: false,
         state: "connecting",
         started: performance.now(),
+        reconnectSize: requestedSize,
         saved: sameIdentity(
           p,
           config.profiles.find((item) => item.id === id),
@@ -1004,12 +1151,15 @@ async function connectEmbedded(
       } catch (error) {
         announce(error, true);
       }
+      if (rememberResolution && session.saved)
+        await saveSelectedResolution(id, requestedSize);
     });
     renderSessions();
     persistWorkspace();
   } catch (error) {
     if (automatic && !shouldRestore()) restoreAttempted.delete(p.id);
     if (!automatic || currentSession === p.id) {
+      showFullscreenResolutionProgress("");
       $("session-status").textContent = "连接失败";
       $("embedded-message").textContent = "连接未建立，请重新连接。";
     }
@@ -1056,6 +1206,7 @@ async function restoreSessions() {
         continue;
       if (
         session.live ||
+        closingSessions.has(session.id) ||
         restoreAttempted.has(session.id) ||
         !savedPasswordIds.has(session.id)
       )
@@ -1086,8 +1237,11 @@ async function updateSessionStatus() {
         .filter((session) => session.live)
         .map(async (session) => {
           try {
+            const started = session.started;
             const state = await invoke("embedded_status", { id: session.id });
-            if (!sessions.includes(session) || connecting || reconnecting)
+            if (
+              !sessions.includes(session) || connecting || reconnecting || session.started !== started
+            )
               return;
             const initial =
               session.state === "connecting" &&
@@ -1116,9 +1270,12 @@ async function updateSessionStatus() {
     if (fitSession === session.id && session.state === "connected")
       scheduleFit();
     const status = session.live ? session.state : "offline";
+    const progress = !session.detached && status === "connecting" && session.reconnectSize &&
+      formatReconnectProgress(session.reconnectSize);
+    showFullscreenResolutionProgress(progress);
     $("session-status").textContent = session.detached
       ? "独立窗口"
-      : ({
+      : progress || ({
           connected: "已连接",
           connecting: "正在连接",
           disconnected: "已断开",
@@ -1126,21 +1283,24 @@ async function updateSessionStatus() {
         }[status] ?? "状态不可用");
     $("embedded-message").textContent = session.detached
       ? "此会话在独立窗口中运行。"
-      : ({
+      : progress || ({
           connected: "远程桌面已连接。",
           connecting: "正在连接远程桌面…",
           disconnected: "远程桌面连接已断开。",
           offline: "点击重新连接以恢复远程桌面。",
         }[status] ?? "远程桌面状态不可用。");
+    const started = session.started;
     const size =
       status === "connected" && !session.detached
         ? await invoke("rdp_desktop_size", { id: session.id }).catch(() => null)
         : null;
-    if (currentSession === session.id && !connecting && !reconnecting) {
+    if (
+      currentSession === session.id && !connecting && !reconnecting && session.started === started
+    ) {
       for (const id of ["session-resolution", "fullscreen-resolution"]) {
         const label = $(id);
         label.hidden = !size;
-        label.textContent = size ? `${size.width} × ${size.height}` : "";
+        label.textContent = size ? formatDesktopSize(size) : "";
       }
     }
   } finally {
@@ -1195,6 +1355,7 @@ function applyStatus(status) {
   const appName = status.app_name === "rdp-quick" ? "rdp-quick" : "RDP快速连接";
   $("app-name").textContent = document.title = appName;
   savedPasswordIds = new Set(status.saved_password_ids ?? []);
+  savedSshPasswordIds = new Set(status.saved_ssh_password_ids ?? []);
   canSave = !status.load_error;
   platform = Boolean(status.platform_supported);
   $("hide").disabled = !status.tray_ready;
@@ -1265,14 +1426,23 @@ $("sync-now").onclick = async () => {
 };
 form.addEventListener("input", (event) => {
   dirty = true;
-  if (event.target.name === "password" && fields.password.value)
-    fields.forget_credential.checked = false;
-  if (
-    event.target.name === "forget_credential" &&
-    fields.forget_credential.checked
-  )
-    fields.password.value = "";
+  for (const [passwordField, forgetField] of [
+    ["password", "forget_credential"],
+    ["ssh_password", "forget_ssh_credential"],
+  ]) {
+    if (event.target.name === passwordField && fields[passwordField].value)
+      fields[forgetField].checked = false;
+    if (event.target.name === forgetField && fields[forgetField].checked)
+      fields[passwordField].value = "";
+  }
 });
+form.addEventListener("invalid", (event) => {
+  const sshSettings = $("ssh-settings");
+  if (sshSettings.contains(event.target)) sshSettings.open = true;
+}, true);
+function clearEditorPasswords() {
+  fields.password.value = fields.ssh_password.value = "";
+}
 form.addEventListener("submit", (event) => {
   event.preventDefault();
   try {
@@ -1281,7 +1451,7 @@ form.addEventListener("submit", (event) => {
     const savedProfile = config.profiles.find((item) => item.id === p.id);
     if (savedProfile && !sameIdentity(p, savedProfile))
       p.id = crypto.randomUUID();
-    fields.password.value = "";
+    clearEditorPasswords();
     dirty = false;
     $("editor-dialog").close();
     void connectEmbedded(p, password, false, Boolean(password));
@@ -1292,24 +1462,43 @@ form.addEventListener("submit", (event) => {
 $("new").onclick = () => void showProfile(null);
 $("save").onclick = async () => {
   try {
+    if (active && editorProfileSnapshot !== connectionEditSnapshot(active)) {
+      announce("此连接已更新。请重新打开编辑窗口后再保存。", true);
+      return;
+    }
     const p = profile(),
       exists = config.profiles.some((item) => item.id === p.id),
       profiles = exists
         ? config.profiles.map((item) => (item.id === p.id ? p : item))
         : [...config.profiles, p];
+    const ssh_profiles = {
+      ...config.ssh_profiles,
+      [p.id]: {
+        port: fields.ssh_port.valueAsNumber,
+        username: fields.ssh_username.value.trim(),
+        identity_file: fields.ssh_identity_file.value,
+        certificate_file: fields.ssh_certificate_file.value,
+      },
+    };
+    const sshCredential = fields.ssh_password.value
+      ? { kind: "ssh", action: "set", id: p.id, password: fields.ssh_password.value }
+      : fields.forget_ssh_credential.checked
+        ? { kind: "ssh", action: "remove", id: p.id }
+        : undefined;
     if (
       await save(
-        { ...config, profiles, default_id: config.default_id ?? p.id },
+        { ...config, profiles, ssh_profiles, default_id: config.default_id ?? p.id },
         p.id,
         fields.password.value
           ? { action: "set", id: p.id, password: fields.password.value }
           : fields.forget_credential.checked
             ? { action: "remove", id: p.id }
             : undefined,
+        sshCredential ? [sshCredential] : undefined,
       )
     ) {
       dirty = false;
-      fields.password.value = "";
+      clearEditorPasswords();
       $("editor-dialog").close();
     }
   } catch (error) {
@@ -1321,15 +1510,17 @@ async function deleteProfiles(ids) {
   const selected = new Set(ids.filter((id) => config.profiles.some((p) => p.id === id)));
   if (!selected.size || !(await confirmAction(`删除所选的 ${selected.size} 条连接？`))) return false;
   const profiles = config.profiles.filter((p) => !selected.has(p.id));
+  const ssh_profiles = { ...config.ssh_profiles };
+  for (const id of selected) delete ssh_profiles[id];
   const deletingActive = selected.has(active);
-  if (await save({ ...config, profiles,
+  if (await save({ ...config, profiles, ssh_profiles,
     default_id: selected.has(config.default_id) ? (profiles[0]?.id ?? null) : config.default_id,
   }, deletingActive ? null : undefined)) {
     batchSelection.clear();
     batchSelecting = false;
     refresh();
     if (deletingActive && $("editor-dialog").open) {
-      fields.password.value = "";
+      clearEditorPasswords();
       $("editor-dialog").close();
       dirty = false;
     }
@@ -1413,6 +1604,14 @@ $("save-shortcut").onclick = async () => {
       announce(error, true);
     }
   }
+};
+$("default-resolution-form").onsubmit = async (event) => {
+  event.preventDefault();
+  if (await save({
+    ...config,
+    default_width: $("default-width").valueAsNumber,
+    default_height: $("default-height").valueAsNumber,
+  })) settings(true);
 };
 $("autostart").onchange = async (event) => {
   const box = event.target,
@@ -1515,7 +1714,7 @@ async function setFullscreen(desired) {
 async function detachSession() {
   if (connecting || reconnecting) return;
   const session = sessions.find((item) => item.id === currentSession);
-  if (!session?.live) return;
+  if (!session?.live || closingSessions.has(session.id)) return;
   if (session.detached) {
     try {
       await invoke("detach_embedded", { id: session.id, name: session.name });
@@ -1555,7 +1754,7 @@ $("focus-detached").onclick = () => void detachSession();
 $("reattach-session").onclick = async () => {
   if (connecting || reconnecting) return;
   const id = currentSession;
-  if (!id) return;
+  if (!id || closingSessions.has(id)) return;
   try {
     await enqueueSurface(() => invoke("reattach_embedded", { id }));
   } catch (error) {
@@ -1589,14 +1788,23 @@ document.addEventListener("keydown", (event) => {
 });
 $("back-connections").onclick = () => showSessionView(false);
 $("sessions-return").onclick = () => showSessionView(true);
-async function reconnectSession(expectedId = currentSession) {
+async function saveSelectedResolution(id, desktopSize) {
+  try {
+    await invoke("rdp_save_resolution", { id, desktopSize });
+  } catch (error) {
+    announce(`保存分辨率失败。${error}`, true);
+  }
+}
+async function reconnectSession(expectedId = currentSession, selection) {
   const session = sessions.find((item) => item.id === currentSession);
   if (
     !session ||
     session.id !== expectedId ||
     session.detached ||
+    (selection && session.state === "connecting") ||
     connecting ||
     reconnecting ||
+    closingSessions.has(session.id) ||
     !platform
   )
     return;
@@ -1605,27 +1813,48 @@ async function reconnectSession(expectedId = currentSession) {
     announce("远程桌面区域不可用。", true);
     return;
   }
+  if (selection) {
+    fitSession = null;
+    clearTimeout(fitTimer);
+  }
+  const desktopSize = selection?.desktopSize;
+  const requestedSize = desktopSize ?? fitDesktopSize(bounds);
+  $("session-resolution").hidden = true;
+  $("fullscreen-resolution").hidden = true;
   if (!session.live) {
-    await connectEmbedded(session.profile, undefined, false, true, bounds);
+    await connectEmbedded(session.profile, undefined, false, true, {
+      requestedSize,
+      rememberResolution: Boolean(selection),
+    });
     return;
   }
   reconnecting = true;
   renderSessions();
-  $("session-status").textContent = "正在重新连接";
-  $("session-resolution").hidden = true;
-  $("fullscreen-resolution").hidden = true;
+  const progress = formatReconnectProgress(requestedSize);
+  showFullscreenResolutionProgress(progress);
+  $("session-status").textContent = $("embedded-message").textContent = progress;
   try {
     const size = await enqueueSurface(() =>
-      invoke("rdp_reconnect", { id: session.id, bounds }),
+      invoke("rdp_reconnect", {
+        id: session.id,
+        bounds,
+        ...(desktopSize && { desktopSize }),
+      }),
     );
     session.state = "connecting";
     session.started = performance.now();
-    if (currentSession === session.id)
-      $("session-status").textContent =
-        `正在重新连接：${size.width} × ${size.height}`;
+    session.reconnectSize = size;
+    if (currentSession === session.id) {
+      const progress = formatReconnectProgress(size);
+      showFullscreenResolutionProgress(progress);
+      $("session-status").textContent = $("embedded-message").textContent = progress;
+    }
+    if (selection && session.saved) await saveSelectedResolution(session.id, size);
   } catch (error) {
-    if (currentSession === session.id)
+    if (currentSession === session.id) {
+      showFullscreenResolutionProgress("");
       $("session-status").textContent = String(error);
+    }
     announce(error, true);
   } finally {
     reconnecting = false;
@@ -1641,6 +1870,13 @@ async function reconnectSession(expectedId = currentSession) {
   }
 }
 $("reconnect-session").onclick = () => void reconnectSession();
+const setResolutionPickerDisabled = bindResolutionPicker(
+  (dialog) => openDialog(dialog.id),
+  () => {
+    const id = currentSession;
+    return (selection) => void reconnectSession(id, selection);
+  },
+);
 function requestFit(id) {
   fitSession = id;
   scheduleFit();
@@ -1682,8 +1918,7 @@ function scheduleFit() {
       return;
     }
     fitSession = null;
-    const width = Math.min(8192, Math.max(200, bounds.width));
-    const height = Math.min(8192, Math.max(200, bounds.height));
+    const { width, height } = fitDesktopSize(bounds);
     if (!size || size.width !== width || size.height !== height)
       await reconnectSession(id);
   }, 350);
@@ -1709,32 +1944,43 @@ for (const [id, action] of [
     action();
   };
 document.addEventListener("contextmenu", (event) => event.preventDefault());
-$("disconnect-session").onclick = async () => {
-  if (connecting || reconnecting) return;
-  const id = currentSession;
-  if (!id) return;
+async function disconnectSession(id = currentSession, focusTab = false) {
+  const session = sessions.find((item) => item.id === id);
+  if (!session || connecting || reconnecting || closingSessions.has(id)) return;
+  closingSessions.add(id);
+  renderSessions();
   try {
-    if (sessions.find((session) => session.id === id)?.live)
-      await enqueueSurface(() => invoke("disconnect_embedded", { id }));
-    sessions = sessions.filter((session) => session.id !== id);
-    restoreAttempted.delete(id);
-    currentSession = sessions.at(-1)?.id ?? null;
-    if (!currentSession) showSessionView(false);
-    else {
-      renderSessions();
-      scheduleSurface();
-      void updateSessionStatus();
-    }
-    persistWorkspace();
-  } catch (error) {
-    announce(error, true);
+    await enqueueSurface(async () => {
+      if (!sessions.includes(session)) return;
+      if (session.live) await invoke("disconnect_embedded", { id });
+      const index = sessions.indexOf(session);
+      sessions = sessions.filter((item) => item !== session);
+      restoreAttempted.delete(id);
+      if (fitSession === id) fitSession = null;
+      if (currentSession === id) {
+        currentSession = sessions[index]?.id ?? sessions.at(-1)?.id ?? null;
+        $("session-resolution").hidden = $("fullscreen-resolution").hidden = true;
+      }
+    });
+  } catch {
+    // The surface queue reports native errors and leaves the tab open.
+  } finally {
+    closingSessions.delete(id);
   }
-};
+  if (!currentSession && sessionVisible) await showSessionView(false);
+  renderSessions();
+  scheduleSurface();
+  persistWorkspace();
+  if (focusTab && sessionVisible && document.activeElement === document.body)
+    $("session-tabs").querySelector('[aria-selected="true"]')?.focus();
+  void updateSessionStatus();
+}
+$("disconnect-session").onclick = () => void disconnectSession();
 async function closeEditor() {
   if (dirty && !(await confirmAction("当前有未保存的改动，仍要关闭吗？")))
     return;
   dirty = false;
-  fields.password.value = "";
+  clearEditorPasswords();
   $("editor-dialog").close();
 }
 for (const button of document.querySelectorAll("[data-close]"))
@@ -1752,9 +1998,7 @@ for (const dialog of document.querySelectorAll("dialog"))
     scheduleSurface();
     void restoreSessions();
   });
-$("editor-dialog").addEventListener("close", () => {
-  fields.password.value = "";
-});
+$("editor-dialog").addEventListener("close", clearEditorPasswords);
 function viewportResized() {
   scheduleSurface();
   if (fitSession) scheduleFit();

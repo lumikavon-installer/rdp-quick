@@ -1,4 +1,9 @@
+mod management;
 mod platform;
+
+pub use management::{
+    ConnectionClient, ConnectionSecret, CredentialEdit, Management, ProfilePatch,
+};
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -15,20 +20,37 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 #[cfg(windows)]
 use uds_windows::{UnixListener as Listener, UnixStream as Stream};
 
-const MAX_REQUEST: usize = 4096;
+const MAX_REQUEST: usize = 32 * 1024;
 const MAX_RESPONSE: usize = 1024 * 1024;
+const MAX_MANAGEMENT_ERROR: usize = 1024;
 const TIMEOUT: Duration = Duration::from_secs(2);
+const MANAGED_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 const UNAVAILABLE: &str = "RDP Quick is not running or its control endpoint is unavailable";
 const PROTOCOL_ERROR: &str = "RDP Quick control request failed";
+pub const CONNECTION_NOT_FOUND: &str = "CONTROL_CONNECTION_NOT_FOUND";
+pub const CONNECTION_AMBIGUOUS: &str = "CONTROL_CONNECTION_AMBIGUOUS";
+
+fn connection_error(code: &str) -> Option<&'static str> {
+    match code {
+        CONNECTION_NOT_FOUND => Some("No matching connection or default connection was found."),
+        CONNECTION_AMBIGUOUS => Some("Multiple connections have that name. Use a connection ID."),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "The public command type takes Management by value"
+)]
 pub enum Command {
     Show,
     Hide,
@@ -36,6 +58,7 @@ pub enum Command {
     Status,
     List,
     Connect { id: Option<String> },
+    Manage { operation: Management },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -164,18 +187,29 @@ fn serve(listener: Listener, stopped: &AtomicBool, handler: &Handler) {
                 let deadline = Instant::now() + TIMEOUT;
                 let result = read_frame(&mut stream, MAX_REQUEST, deadline, stopped)
                     .and_then(|bytes| serde_json::from_slice::<Command>(&bytes).map_err(|_| ()))
-                    .and_then(|command| handler(command).map_err(|_| ()));
+                    .map_err(|_| Value::Null)
+                    .and_then(|command| {
+                        let management = matches!(&command, Command::Manage { .. });
+                        let connect = matches!(&command, Command::Connect { .. });
+                        handler(command).map_err(|mut error| {
+                            if (management && !error.is_empty())
+                                || (connect && connection_error(&error).is_some())
+                            {
+                                error.truncate(error.floor_char_boundary(MAX_MANAGEMENT_ERROR));
+                                Value::String(error)
+                            } else {
+                                Value::Null
+                            }
+                        })
+                    });
                 let response = match result {
                     Ok(value) => Response { ok: true, value },
-                    Err(()) => Response {
-                        ok: false,
-                        value: Value::Null,
-                    },
+                    Err(value) => Response { ok: false, value },
                 };
                 if let Ok(bytes) = serde_json::to_vec(&response)
                     && bytes.len() <= MAX_RESPONSE
                 {
-                    let _ = write_frame(&mut stream, &bytes, deadline, stopped);
+                    let _ = write_frame(&mut stream, &bytes, Instant::now() + TIMEOUT, stopped);
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -187,23 +221,17 @@ fn serve(listener: Listener, stopped: &AtomicBool, handler: &Handler) {
 }
 
 fn transfer(
-    stream: &mut Stream,
-    bytes: &mut [u8],
-    write: bool,
+    length: usize,
     deadline: Instant,
     stopped: &AtomicBool,
+    mut step: impl FnMut(usize) -> std::io::Result<usize>,
 ) -> Result<(), ()> {
     let mut position = 0;
-    while position < bytes.len() {
+    while position < length {
         if stopped.load(Ordering::Acquire) || Instant::now() >= deadline {
             return Err(());
         }
-        let result = if write {
-            stream.write(&bytes[position..])
-        } else {
-            stream.read(&mut bytes[position..])
-        };
-        match result {
+        match step(position) {
             Ok(0) => return Err(()),
             Ok(count) => position += count,
             Err(error)
@@ -225,15 +253,19 @@ fn read_frame(
     limit: usize,
     deadline: Instant,
     stopped: &AtomicBool,
-) -> Result<Vec<u8>, ()> {
+) -> Result<Zeroizing<Vec<u8>>, ()> {
     let mut header = [0; 4];
-    transfer(stream, &mut header, false, deadline, stopped)?;
+    transfer(header.len(), deadline, stopped, |position| {
+        stream.read(&mut header[position..])
+    })?;
     let length = u32::from_be_bytes(header) as usize;
     if length == 0 || length > limit {
         return Err(());
     }
-    let mut bytes = vec![0; length];
-    transfer(stream, &mut bytes, false, deadline, stopped)?;
+    let mut bytes = Zeroizing::new(vec![0; length]);
+    transfer(length, deadline, stopped, |position| {
+        stream.read(&mut bytes[position..])
+    })?;
     Ok(bytes)
 }
 
@@ -243,9 +275,13 @@ fn write_frame(
     deadline: Instant,
     stopped: &AtomicBool,
 ) -> Result<(), ()> {
-    let mut header = (bytes.len() as u32).to_be_bytes();
-    transfer(stream, &mut header, true, deadline, stopped)?;
-    transfer(stream, &mut bytes.to_vec(), true, deadline, stopped)
+    let header = (bytes.len() as u32).to_be_bytes();
+    transfer(header.len(), deadline, stopped, |position| {
+        stream.write(&header[position..])
+    })?;
+    transfer(bytes.len(), deadline, stopped, |position| {
+        stream.write(&bytes[position..])
+    })
 }
 
 /// Send one command to the running application.
@@ -272,22 +308,45 @@ pub fn request(state_dir: &Path, command: Command) -> Result<Value, String> {
     stream
         .set_nonblocking(true)
         .map_err(|_| UNAVAILABLE.to_owned())?;
-    let bytes = serde_json::to_vec(&command).map_err(|_| PROTOCOL_ERROR.to_owned())?;
-    if bytes.len() > MAX_REQUEST {
-        return Err(PROTOCOL_ERROR.to_owned());
-    }
+    let management = matches!(&command, Command::Manage { .. });
+    let connect = matches!(&command, Command::Connect { .. });
     let stopped = AtomicBool::new(false);
     let deadline = Instant::now() + TIMEOUT;
-    write_frame(&mut stream, &bytes, deadline, &stopped).map_err(|_| PROTOCOL_ERROR.to_owned())?;
-    let bytes = read_frame(&mut stream, MAX_RESPONSE, deadline, &stopped)
-        .map_err(|_| PROTOCOL_ERROR.to_owned())?;
+    {
+        let mut bytes = Zeroizing::new(vec![0; MAX_REQUEST]);
+        let mut remaining = bytes.as_mut_slice();
+        serde_json::to_writer(&mut remaining, &command).map_err(|_| PROTOCOL_ERROR.to_owned())?;
+        drop(command);
+        let length = MAX_REQUEST - remaining.len();
+        write_frame(&mut stream, &bytes[..length], deadline, &stopped)
+            .map_err(|_| PROTOCOL_ERROR.to_owned())?;
+    }
+    let response_timeout = if management || connect {
+        MANAGED_RESPONSE_TIMEOUT
+    } else {
+        TIMEOUT
+    };
+    let bytes = read_frame(
+        &mut stream,
+        MAX_RESPONSE,
+        Instant::now() + response_timeout,
+        &stopped,
+    )
+    .map_err(|_| PROTOCOL_ERROR.to_owned())?;
     let response: Response =
         serde_json::from_slice(&bytes).map_err(|_| PROTOCOL_ERROR.to_owned())?;
     if response.ok {
-        Ok(response.value)
-    } else {
-        Err(PROTOCOL_ERROR.to_owned())
+        return Ok(response.value);
     }
+    Err(match response.value {
+        Value::String(error)
+            if management && !error.is_empty() && error.len() <= MAX_MANAGEMENT_ERROR =>
+        {
+            error
+        }
+        Value::String(code) if connect => connection_error(&code).unwrap_or(PROTOCOL_ERROR).into(),
+        _ => PROTOCOL_ERROR.into(),
+    })
 }
 
 /// Resolve Tauri's `app_local_data_dir` for the fixed application identifier.

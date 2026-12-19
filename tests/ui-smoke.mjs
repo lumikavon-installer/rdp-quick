@@ -6,7 +6,8 @@ const {chromium}=await import(process.env.PLAYWRIGHT_MODULE||"playwright");
 const files=new Map(await Promise.all([
  ["/","index.html","text/html"],["/app.js","app.js","text/javascript"],["/style.css","style.css","text/css"],
  ["/tools.js","tools.js","text/javascript"],["/tools.css","tools.css","text/css"],
- ["/detached.html","detached.html","text/html"],["/detached.js","detached.js","text/javascript"]
+ ["/detached.html","detached.html","text/html"],["/detached.js","detached.js","text/javascript"],
+ ["/resolution.js","resolution.js","text/javascript"]
 ].map(async ([route,name,type])=>[route,[await readFile(new URL("../ui/"+name,import.meta.url)),type]])));
 const server=createServer((request,response)=>{
  const file=files.get(request.url);
@@ -29,13 +30,18 @@ try{
       if(location.pathname==="/detached.html"){
        const calls=[],events=new Map(),status={name:"独立连接",ready:false,fullscreen:false,state:"connecting"};
        let desktopSize={width:800,height:600};
-      Object.defineProperty(window,"fixture",{value:{calls,fire:(name,payload)=>events.get(name)?.({payload}),setStatus:next=>Object.assign(status,next)}});
+       Object.defineProperty(window,"fixture",{value:{calls,fire:(name,payload)=>events.get(name)?.({payload}),setStatus:next=>Object.assign(status,next),config:()=>JSON.parse(localStorage.getItem("fixture-config"))}});
       window.__TAURI__={core:{invoke:async(command,args)=>{
        calls.push([command,structuredClone(args)]);
        switch(command){
          case "detached_status":return structuredClone(status);
          case "rdp_fullscreen":status.fullscreen=args.fullscreen;return status.fullscreen;
-          case "rdp_reconnect":desktopSize={width:args.bounds.width,height:args.bounds.height};return desktopSize;
+            case "rdp_reconnect":desktopSize=args.desktopSize??{width:args.bounds.width,height:args.bounds.height};return desktopSize;
+           case "rdp_save_resolution":{
+            const config=JSON.parse(localStorage.getItem("fixture-config"));
+            Object.assign(config.profiles.find(profile=>profile.id==="sort-1"),args.desktopSize);
+            localStorage.setItem("fixture-config",JSON.stringify(config));return;
+           }
           case "rdp_desktop_size":return desktopSize;
          case "present_detached":case "reattach_embedded":case "rdp_cycle":return;
         default:throw new Error("Unexpected detached IPC command: "+command);
@@ -47,51 +53,104 @@ try{
     const initial={profiles:[
      {...baseProfile,id:"profile-1",name:"现有连接",host:"203.0.113.11"},
      {...baseProfile,id:"profile-2",name:"第二连接",host:"203.0.113.12"}
-     ],groups:[],default_id:"profile-1",close_to_tray:true,minimize_to_tray:true,silent_start:false,view_mode:"list",open_shortcut:"Alt+Shift+R",panel_shortcut_enabled:true};
+      ],groups:[],ssh_profiles:{},default_id:"profile-1",default_width:1366,default_height:768,close_to_tray:true,minimize_to_tray:true,silent_start:false,view_mode:"list",open_shortcut:"Alt+Shift+R",panel_shortcut_enabled:true};
     const read=(key,fallback)=>JSON.parse(localStorage.getItem("fixture-"+key)??JSON.stringify(fallback));
     const write=(key,value)=>localStorage.setItem("fixture-"+key,JSON.stringify(value));
     let config=read("config",initial),workspace=read("workspace",{selected_group:"all",session_ids:[],active_session:null,show_sessions:false});
-    let credentials=read("credentials",{}),autostart=read("autostart",false),visible=read("visible",true);
+    let credentials=read("credentials",{}),sshCredentials=read("ssh-credentials",{}),autostart=read("autostart",false),visible=read("visible",true);
       const calls=[],events=new Map();
       let embeddedStatus="connected";
       let desktopSize={width:800,height:600};
-     Object.defineProperty(window,"fixture",{value:{calls,fire:(name,payload)=>events.get(name)?.({payload}),setEmbeddedStatus:(status)=>{embeddedStatus=status;},config:()=>structuredClone(config),workspace:()=>structuredClone(workspace),credentials:()=>Object.keys(credentials),prepareRestore:(next)=>{workspace=next;visible=false;write("workspace",workspace);write("visible",false);}}});
+      const updateProfile=(id,changes)=>{
+       Object.assign(config.profiles.find(profile=>profile.id===id),changes);
+       write("config",config);
+      };
+      Object.defineProperty(window,"fixture",{value:{calls,fire:(name,payload)=>events.get(name)?.({payload}),updateProfile,setEmbeddedStatus:(status)=>{embeddedStatus=status;},config:()=>structuredClone(config),workspace:()=>structuredClone(workspace),credentials:()=>Object.keys(credentials),sshCredentials:()=>Object.keys(sshCredentials),prepareRestore:(next)=>{workspace=next;visible=false;write("workspace",workspace);write("visible",false);}}});
     window.__TAURI__={core:{invoke:async(command,args)=>{
      calls.push([command,structuredClone(args)]);
      switch(command){
-      case "status":return {config:structuredClone(config),load_error:null,autostart,shortcuts:[config.open_shortcut,"Ctrl+Alt+F10"],platform_supported:true,tray_ready:true,dev_mode:devMode,saved_password_ids:Object.keys(credentials),window_visible:visible,workspace:structuredClone(workspace)};
+      case "status":return {config:structuredClone(config),load_error:null,autostart,shortcuts:[config.open_shortcut,"Ctrl+Alt+F10"],platform_supported:true,tray_ready:true,dev_mode:devMode,saved_password_ids:Object.keys(credentials),saved_ssh_password_ids:Object.keys(sshCredentials),window_visible:visible,workspace:structuredClone(workspace)};
        case "save_config":
         config=structuredClone(args.config);write("config",config);
-        for(const id of Object.keys(credentials))if(!config.profiles.some(profile=>profile.id===id))delete credentials[id];
+        for(const vault of [credentials,sshCredentials])for(const id of Object.keys(vault))if(!config.profiles.some(profile=>profile.id===id))delete vault[id];
         for(const credential of [args.credential,...(args.credentials??[])].filter(Boolean)){
-         if(credential.action==="set")credentials[credential.id]=credential.password;
-         if(credential.action==="remove")delete credentials[credential.id];
+         const vault=credential.kind==="ssh"?sshCredentials:credentials;
+         if(credential.action==="set")vault[credential.id]=credential.password;
+         if(credential.action==="remove")delete vault[credential.id];
         }
-       write("credentials",credentials);return structuredClone(config);
+       write("credentials",credentials);write("ssh-credentials",sshCredentials);return structuredClone(config);
       case "save_workspace":workspace=structuredClone(args.workspace);write("workspace",workspace);return;
       case "set_autostart":autostart=args.enabled;write("autostart",autostart);return autostart;
         case "connect_embedded":return args.profile.id;
-         case "rdp_reconnect":desktopSize={width:args.bounds.width,height:args.bounds.height};return desktopSize;
+           case "rdp_reconnect":desktopSize=args.desktopSize??{width:args.bounds.width,height:args.bounds.height};return desktopSize;
+          case "rdp_save_resolution":updateProfile(args.id,args.desktopSize);return;
          case "rdp_desktop_size":return desktopSize;
        case "rdp_fullscreen":return args.fullscreen;
        case "detach_embedded":case "reattach_embedded":return;
        case "embedded_status":return embeddedStatus;
        case "rdp_sync_status":return {registered:true,enabled:true,running:false,auto_sync:true,manager_auto_sync:true,last_synced_at:null,error_code:null};
        case "rdp_sync_now":return;
-      case "present_embedded":case "disconnect_embedded":case "hide":case "window_action":return;
+       case "open_ssh":case "open_mstsc":case "present_embedded":case "disconnect_embedded":case "hide":case "window_action":return;
       default:throw new Error("Unexpected IPC command: "+command);
      }
     }},event:{listen:async(name,callback)=>{events.set(name,callback);return()=>events.delete(name);}}};
    },devMode);
    const waitForCall=async(command,count=1)=>page.waitForFunction(({command,count})=>window.fixture.calls.filter(call=>call[0]===command).length>=count,{command,count});
      const calls=async(command)=>page.evaluate(command=>window.fixture.calls.filter(call=>call[0]===command).map(call=>call[1]),command);
-     const physicalBounds=selector=>page.locator(selector).evaluate(element=>{
+      const physicalBounds=selector=>page.locator(selector).evaluate(element=>{
       const rect=element.getBoundingClientRect(),scale=window.devicePixelRatio;
       const x=Math.round(Math.max(0,rect.left)*scale),y=Math.round(Math.max(0,rect.top)*scale);
       return {x,y,width:Math.round(Math.min(innerWidth,rect.right)*scale)-x,height:Math.round(Math.min(innerHeight,rect.bottom)*scale)-y};
-     });
+      });
+      const chooseResolution=async(trigger,value)=>{
+       await page.locator(trigger).click();
+       await page.locator("#rdp-resolution-dialog").waitFor({state:"visible"});
+       const options=page.locator("#rdp-resolution-options");
+       if(await options.evaluate(element=>element.tagName)==="SELECT")await options.selectOption(value);
+       else await options.locator(`[value="${value}"], [data-value="${value}"]`).click();
+      };
+       const checkResolutionChange=async({trigger,value,desktopSize,surface,label,id,profileId=id})=>{
+        const previousCalls=(await calls("rdp_reconnect")).length;
+        const previousSaves=(await calls("rdp_save_resolution")).length;
+        await chooseResolution(trigger,value);
+        await waitForCall("rdp_reconnect",previousCalls+1);
+        await waitForCall("rdp_save_resolution",previousSaves+1);
+       await page.locator("#rdp-resolution-dialog").waitFor({state:"hidden"});
+       const reconnects=await calls("rdp_reconnect"),last=reconnects.at(-1);
+       assert.equal(reconnects.length,previousCalls+1,"choosing a resolution reconnects exactly once");
+        assert.deepEqual(last,{...(id?{id}:{}),bounds:await physicalBounds(surface),desktopSize});
+        const saves=await calls("rdp_save_resolution");
+        assert.equal(saves.length,previousSaves+1,"choosing a resolution saves exactly once");
+        assert.deepEqual(saves.at(-1),{...(id?{id}:{}),desktopSize});
+        const profile=await page.evaluate(id=>window.fixture.config().profiles.find(profile=>profile.id===id),profileId);
+        assert.deepEqual({width:profile.width,height:profile.height},desktopSize,"manual resolution updates the target profile");
+       assert.notDeepEqual(desktopSize,{width:last.bounds.width,height:last.bounds.height},"desktop size is independent of physical bounds");
+       await page.waitForFunction(({label,desktopSize})=>document.querySelector(label).textContent===`${desktopSize.width} × ${desktopSize.height}`,{label,desktopSize});
+      };
     const checkOverflow=async()=>assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),viewport.width,"horizontal overflow");
-    const editProfile=async(name)=>page.locator(".profile").filter({hasText:name}).getByRole("button",{name:"编辑"}).click();
+     const editProfile=async(name)=>page.locator(".profile").filter({hasText:name}).getByRole("button",{name:"编辑"}).click();
+     const editorField=name=>page.locator(`#editor [name="${name}"]`);
+     const openSshEditor=async()=>{
+      const summaries=editorField("ssh_port").locator('xpath=ancestor::details[not(@open)]/summary');
+      while(await summaries.count())await summaries.first().click();
+     };
+     const setEditorValue=async(name,value)=>{
+      const field=editorField(name);
+      if(await field.evaluate(element=>element.tagName)==="SELECT")await field.selectOption(value);
+      else await field.fill(value);
+     };
+     const checkEditorDefaults=async(colorDepth)=>{
+      for(const [name,checked] of [["redirect_clipboard",true],["redirect_drives",true],["redirect_printers",false],["redirect_smart_cards",false]])
+       assert.equal(await editorField(name).isChecked(),checked,`${name} default`);
+      assert.equal(await editorField("scale_percent").inputValue(),"100");
+      assert.equal(await editorField("color_depth").inputValue(),String(colorDepth));
+      assert.equal(await editorField("width").inputValue(),"");
+      assert.equal(await editorField("height").inputValue(),"");
+      await openSshEditor();
+      for(const [name,value] of [["ssh_port","22"],["ssh_username",""],["ssh_identity_file",""],["ssh_certificate_file",""],["ssh_password",""]])
+       assert.equal(await editorField(name).inputValue(),value,`${name} default`);
+      await checkOverflow();
+     };
     const checkIconButton=async(button,label)=>{
      assert.equal(await button.getAttribute("aria-label"),label);
      assert.equal(await button.locator('svg[aria-hidden="true"]').count(),1,`${label} must contain an accessible decorative icon`);
@@ -130,11 +189,36 @@ try{
     for(const [id,label] of [["settings-open","设置"],["hide","隐藏到托盘"],["minimize","最小化"],["maximize","最大化或还原"],["close","关闭"],["group-new","新建分组"]])await checkIconButton(page.locator("#"+id),label);
     if(devMode)await checkIconButton(page.locator("#devtools"),"开发者工具");
     const firstCard=page.locator(".profile").filter({hasText:"现有连接"});
-    for(const label of ["连接 现有连接","编辑 现有连接"])await checkIconButton(firstCard.getByRole("button",{name:label,exact:true}),label);
+     for(const label of ["连接 现有连接","使用 MSTSC 打开 现有连接","SSH 连接 现有连接","编辑 现有连接"])await checkIconButton(firstCard.getByRole("button",{name:label,exact:true}),label);
+     await firstCard.getByRole("button",{name:"SSH 连接 现有连接",exact:true}).click();
+     await waitForCall("open_ssh");
+     assert.deepEqual((await calls("open_ssh"))[0],{id:"profile-1"});
+    await firstCard.getByRole("button",{name:"使用 MSTSC 打开 现有连接",exact:true}).click();
+    await waitForCall("open_mstsc");
+    assert.deepEqual((await calls("open_mstsc"))[0],{profile:await page.evaluate(()=>window.fixture.config().profiles[0])});
+    assert.equal((await calls("connect_embedded")).length,0);
    await checkOverflow();
 
-   // Connecting a new profile with a one-time password must not save either.
-   await page.locator("#new").click();
+    if (viewport.width === 1040 && devMode) {
+     await editProfile("现有连接");
+     const saveCount=(await calls("save_config")).length;
+     await page.evaluate(async()=>{
+      window.fixture.updateProfile("profile-1",{port:3391});
+      await window.fixture.fire("rdp-config-updated");
+     });
+     await page.locator("#save").click();
+     assert.match(await page.locator("#status").textContent(),/此连接已更新/);
+     assert.equal((await calls("save_config")).length,saveCount);
+     await page.locator('[data-close="editor-dialog"]').click();
+     await page.evaluate(async()=>{
+      window.fixture.updateProfile("profile-1",{port:3389});
+      await window.fixture.fire("rdp-config-updated");
+     });
+    }
+
+    // Connecting a new profile with a one-time password must not save either.
+    await page.locator("#new").click();
+    await checkEditorDefaults(16);
    await page.locator("[name=name]").fill("临时连接");
    await page.locator("[name=host]").fill("203.0.113.99");
    await page.locator("[name=password]").fill("one-time-placeholder");
@@ -143,7 +227,10 @@ try{
    await page.waitForFunction(()=>document.getElementById("session-status").textContent==="已连接");
    const first=(await calls("connect_embedded"))[0];
    assert.equal(first.profile.host,"203.0.113.99");
-   assert.equal(first.profile.engine,"activex");
+    assert.equal(first.profile.engine,"activex");
+    assert.deepEqual({width:first.profile.width,height:first.profile.height},{width:null,height:null},"inherited resolution remains nullable in the UI IPC payload");
+    for(const [name,value] of Object.entries({redirect_clipboard:true,redirect_drives:true,redirect_printers:false,redirect_smart_cards:false,scale_percent:100,color_depth:16}))
+     assert.equal(first.profile.advanced[name],value,`${name} default reaches IPC`);
    assert.equal(first.password,"one-time-placeholder");
    assert.equal(first.savedOnly,undefined);
    assert.ok(first.bounds.width>0&&first.bounds.height>0&&first.bounds.x>=0&&first.bounds.y>=0);
@@ -161,8 +248,12 @@ try{
    assert.ok(!(await page.evaluate(()=>JSON.stringify(window.fixture.config()))).includes("one-time-placeholder"));
    assert.ok(!(await page.evaluate(()=>JSON.stringify(window.fixture.calls.filter(([command])=>command==="save_config"||command==="save_workspace")))).includes("one-time-placeholder"));
    assert.ok(!(await page.evaluate(()=>JSON.stringify(localStorage))).includes("one-time-placeholder"));
-   assert.ok(!(await page.evaluate(()=>window.fixture.workspace().session_ids)).includes(first.profile.id));
-   await checkOverflow();
+    assert.ok(!(await page.evaluate(()=>window.fixture.workspace().session_ids)).includes(first.profile.id));
+    await page.locator("#session-open-mstsc").click();
+    await waitForCall("open_mstsc",2);
+    assert.deepEqual((await calls("open_mstsc"))[1],{profile:first.profile});
+    assert.equal(await page.locator('#session-tabs [aria-selected="true"]').textContent(),"临时连接");
+    await checkOverflow();
    await page.locator("#back-connections").click();
    await page.locator("#connections-view").waitFor({state:"visible"});
     assert.ok((await calls("present_embedded")).some(args=>args.id===null&&args.bounds===null));
@@ -179,10 +270,16 @@ try{
     assert.equal(await page.locator("#embedded-message").textContent(),"远程桌面连接已断开。");
     await page.locator("#disconnect-session").click();
    await waitForCall("disconnect_embedded");
-   assert.equal((await calls("disconnect_embedded"))[0].id,first.profile.id);
-   await page.locator("#connections-view").waitFor({state:"visible"});
+    assert.equal((await calls("disconnect_embedded"))[0].id,first.profile.id);
+    await page.locator("#connections-view").waitFor({state:"visible"});
+    await page.locator("#sessions-return").click();
+    await page.locator("#session-view").waitFor({state:"visible"});
+    assert.equal(await page.locator("#session-tabs [role=tab]").count(),0);
+    assert.equal(await page.locator("#session-list .session-list-item").filter({hasText:"现有连接"}).locator("small").first().textContent(),"待连接");
+    await page.locator("#back-connections").click();
+    await page.locator("#connections-view").waitFor({state:"visible"});
 
-   await page.locator("#group-new").click();
+    await page.locator("#group-new").click();
    await page.locator("#group-name").fill("工作");
    await page.locator("#group-form").getByRole("button",{name:"保存"}).click();
    await page.locator("#group-dialog").waitFor({state:"hidden"});
@@ -190,8 +287,17 @@ try{
     assert.equal(group.name,"工作");
     assert.ok(group.id);
     for(const label of ["重命名分组 工作","删除分组 工作"])await checkIconButton(page.getByRole("button",{name:label,exact:true}),label);
-   await editProfile("现有连接");
-   await page.locator("[name=group_id]").selectOption(group.id);
+    await editProfile("现有连接");
+    await checkEditorDefaults(32);
+    await page.locator("[name=group_id]").selectOption(group.id);
+    await editorField("redirect_clipboard").uncheck();
+    await editorField("redirect_drives").uncheck();
+    await editorField("redirect_printers").check();
+    await editorField("redirect_smart_cards").check();
+    await setEditorValue("scale_percent","125");
+    await setEditorValue("color_depth","16");
+    await editorField("width").fill("1920");
+    await editorField("height").fill("1080");
    await page.locator("[name=password]").fill("saved-placeholder");
    await page.locator("#save").click();
    await page.locator("#editor-dialog").waitFor({state:"hidden"});
@@ -199,7 +305,30 @@ try{
    assert.deepEqual(saved.credential,{action:"set",id:"profile-1",password:"saved-placeholder"});
    assert.ok(!JSON.stringify(saved.config).includes("saved-placeholder"));
    assert.deepEqual(await page.evaluate(()=>window.fixture.credentials()),["profile-1"]);
-   assert.equal((await page.evaluate(()=>window.fixture.config())).profiles.find(profile=>profile.id==="profile-1").group_id,group.id);
+    assert.equal((await page.evaluate(()=>window.fixture.config())).profiles.find(profile=>profile.id==="profile-1").group_id,group.id);
+    const profileSettings=await page.evaluate(()=>window.fixture.config().profiles.find(profile=>profile.id==="profile-1"));
+    assert.deepEqual({width:profileSettings.width,height:profileSettings.height},{width:1920,height:1080});
+    for(const [name,value] of Object.entries({redirect_clipboard:false,redirect_drives:false,redirect_printers:true,redirect_smart_cards:true,scale_percent:125,color_depth:16}))
+     assert.equal(profileSettings.advanced[name],value,`${name} persisted`);
+    await editProfile("现有连接");
+    await openSshEditor();
+    assert.equal(await page.locator("#forget-ssh-credential-label").isVisible(),false,"RDP credential must not imply an SSH credential");
+    for(const [name,value] of [["ssh_port","2222"],["ssh_username","ssh-user"],["ssh_identity_file","C:\\keys\\id_ed25519"],["ssh_certificate_file","C:\\keys\\id_ed25519-cert.pub"],["ssh_password","ssh-fixture-placeholder"]])
+     await editorField(name).fill(value);
+    await page.locator("#save").click();
+    await page.locator("#editor-dialog").waitFor({state:"hidden"});
+    const sshSave=(await calls("save_config")).at(-1);
+    assert.deepEqual(sshSave.credentials,[{kind:"ssh",action:"set",id:"profile-1",password:"ssh-fixture-placeholder"}]);
+    assert.equal(sshSave.credential,undefined,"SSH save must not modify the RDP credential");
+    assert.deepEqual(sshSave.config.ssh_profiles["profile-1"],{port:2222,username:"ssh-user",identity_file:"C:\\keys\\id_ed25519",certificate_file:"C:\\keys\\id_ed25519-cert.pub"});
+    assert.ok(!JSON.stringify(sshSave.config).includes("ssh-fixture-placeholder"));
+    assert.deepEqual(await page.evaluate(()=>window.fixture.credentials()),["profile-1"]);
+    assert.deepEqual(await page.evaluate(()=>window.fixture.sshCredentials()),["profile-1"]);
+    assert.ok(!(await page.evaluate(()=>Object.entries(localStorage).filter(([key])=>key!=="fixture-ssh-credentials").map(([,value])=>value).join("\n"))).includes("ssh-fixture-placeholder"),"SSH secret must stay in the mock vault");
+    const [sshDownload]=await Promise.all([page.waitForEvent("download"),page.locator("#export-connections").click()]);
+    const sshExportChunks=[];
+    for await(const chunk of await sshDownload.createReadStream())sshExportChunks.push(chunk);
+    assert.ok(!Buffer.concat(sshExportChunks).toString("utf8").includes("ssh-fixture-placeholder"),"export must exclude the SSH credential");
    await page.locator("#groups .group-button").filter({hasText:"工作"}).click();
    assert.equal(await page.locator(".profile").count(),1);
    await page.locator("#view-grid").click();
@@ -207,7 +336,15 @@ try{
    assert.equal(await page.locator("#view-grid").getAttribute("aria-pressed"),"true");
    await checkOverflow();
 
-    await page.locator("#settings-open").click();
+     await page.locator("#settings-open").click();
+     const resolutionPanel=await page.locator("#default-width").evaluate(element=>element.closest('[role="tabpanel"]').id);
+     await page.locator(`#${resolutionPanel.replace("panel","tab")}`).click();
+     assert.equal(await page.locator("#default-width").inputValue(),"1366");
+     assert.equal(await page.locator("#default-height").inputValue(),"768");
+     await page.locator("#default-width").fill("1600");
+     await page.locator("#default-height").fill("900");
+     await page.locator("#save-default-resolution").click();
+     await page.waitForFunction(()=>window.fixture.config().default_width===1600&&window.fixture.config().default_height===900);
     for(const [name,controls] of [["startup",["autostart","silent-start"]],["window",["close-to-tray","minimize-to-tray"]],["shortcuts",["open-shortcut"]]]){
      for(const control of controls)assert.equal(await page.locator(`#settings-panel-${name} #${control}`).count(),1,`${control} belongs to ${name}`);
     }
@@ -261,14 +398,18 @@ try{
    await page.waitForTimeout(250);
    const restored=await calls("connect_embedded");
    assert.equal(restored.length,1,"profile without saved credential must not reconnect");
-   assert.equal(restored[0].profile.id,"profile-1");
+     assert.equal(restored[0].profile.id,"profile-1");
+     assert.deepEqual({width:restored[0].profile.width,height:restored[0].profile.height},{width:1920,height:1080});
+     for(const [name,value] of Object.entries({redirect_clipboard:false,redirect_drives:false,redirect_printers:true,redirect_smart_cards:true,scale_percent:125,color_depth:16}))
+      assert.equal(restored[0].profile.advanced[name],value,`${name} reaches restored connection`);
     assert.equal(restored[0].savedOnly,true);
     assert.ok(!Object.hasOwn(restored[0],"password"));
     await page.locator("#session-group").selectOption("all");
     const sessionItem=name=>page.locator("#session-list .session-list-item").filter({hasText:name});
     await sessionItem("现有连接").locator(".session-dot.online").waitFor();
     assert.equal(await sessionItem("第二连接").locator(".session-dot.offline").count(),1);
-    assert.deepEqual(await page.locator("#session-list .session-list-heading").allTextContents(),["活动连接1","离线连接1"]);
+     assert.deepEqual(await page.locator("#session-list .session-list-heading").allTextContents(),["活动连接1","待连接1"]);
+     assert.equal(await sessionItem("第二连接").locator("small").first().textContent(),"待连接");
     await page.locator("#session-search").fill("第二");
     assert.equal(await sessionItem("现有连接").count(),0);
     assert.equal(await sessionItem("第二连接").count(),1);
@@ -294,7 +435,8 @@ try{
       const {width,height}=window.fixture.config().profiles.find(profile=>profile.id==="profile-1");
       return {width,height};
      });
-     const configSaveCount=(await calls("save_config")).length;
+      const configSaveCount=(await calls("save_config")).length;
+      const resolutionSaveCount=(await calls("rdp_save_resolution")).length;
      const beforeResize=await physicalBounds("#embedded-surface");
      await page.setViewportSize({width:viewport.width-40,height:viewport.height-35});
      const resizedBounds=await physicalBounds("#embedded-surface");
@@ -308,7 +450,8 @@ try{
       const {width,height}=window.fixture.config().profiles.find(profile=>profile.id==="profile-1");
       return {width,height};
      }),profileResolution,"reconnect must not change the saved resolution");
-     assert.equal((await calls("save_config")).length,configSaveCount,"reconnect must not save profile settings");
+      assert.equal((await calls("save_config")).length,configSaveCount,"reconnect must not save profile settings");
+      assert.equal((await calls("rdp_save_resolution")).length,resolutionSaveCount,"viewport reconnect must not persist resolution");
      assert.equal((await calls("connect_embedded")).length,connectionCount,"live reconnect must not create a new control");
      assert.equal((await calls("disconnect_embedded")).length,disconnectionCount,"live reconnect must not destroy the control");
      await page.setViewportSize(viewport);
@@ -331,13 +474,19 @@ try{
      return last?.id==="profile-1"&&JSON.stringify(last.bounds)===JSON.stringify(expected);
      });
      await waitForCall("rdp_reconnect",reconnectBeforeFullscreen+1);
-     assert.deepEqual((await calls("rdp_reconnect")).at(-1),{id:"profile-1",bounds:fullscreenBounds});
+      assert.deepEqual((await calls("rdp_reconnect")).at(-1),{id:"profile-1",bounds:fullscreenBounds});
+      assert.equal((await calls("rdp_save_resolution")).length,resolutionSaveCount,"automatic fullscreen fit must not persist resolution");
      assert.ok(Math.abs(fullscreenBounds.width/fullscreenBounds.height-viewport.width/viewport.height)<0.002,"fullscreen reconnect keeps the viewport ratio");
      await page.locator("#fullscreen-menu-toggle").click();
      assert.equal(await page.locator("#fullscreen-menu").isVisible(),true);
-     await page.waitForFunction(()=>window.fixture.calls.filter(([command])=>command==="present_embedded").at(-1)?.[1].overlay?.height>60);
-     assert.deepEqual((await calls("present_embedded")).at(-1).overlay,await physicalBounds("#fullscreen-controls"));
-     await page.keyboard.press("Escape");
+      await page.waitForFunction(()=>window.fixture.calls.filter(([command])=>command==="present_embedded").at(-1)?.[1].overlay?.height>60);
+      assert.deepEqual((await calls("present_embedded")).at(-1).overlay,await physicalBounds("#fullscreen-controls"));
+      if(viewport.width===1040&&devMode){
+       await checkResolutionChange({trigger:"#fullscreen-resolution-picker",value:"1920x1080",desktopSize:{width:1920,height:1080},surface:"#embedded-surface",label:"#fullscreen-resolution",id:"profile-1"});
+       assert.equal(await page.locator("body.session-fullscreen").count(),1);
+       if(!await page.locator("#fullscreen-menu").isVisible())await page.locator("#fullscreen-menu-toggle").click();
+      }
+      await page.keyboard.press("Escape");
      assert.equal(await page.locator("#fullscreen-menu").isVisible(),false);
      assert.equal(await page.locator("#fullscreen-menu-toggle").isVisible(),true);
      await page.locator("#fullscreen-menu-toggle").click();
@@ -347,16 +496,54 @@ try{
      await page.locator("#fullscreen-previous").click();
      await page.waitForFunction(()=>document.querySelector('#session-tabs [aria-selected="true"]').textContent.includes("现有连接"));
      await page.waitForFunction(()=>document.getElementById("session-status").textContent==="已连接");
-     const reconnectBeforeExit=(await calls("rdp_reconnect")).length;
+      const reconnectBeforeExit=(await calls("rdp_reconnect")).length;
+      const resolutionSavesBeforeExit=(await calls("rdp_save_resolution")).length;
      await page.locator("#fullscreen-menu-toggle").click();
      await page.locator("#fullscreen-exit").click();
      await page.waitForFunction(()=>!document.body.classList.contains("session-fullscreen"));
      assert.deepEqual((await calls("rdp_fullscreen")).at(-1),{fullscreen:false});
      assert.equal(await page.locator(".session-sidebar").isVisible(),true);
-     await waitForCall("rdp_reconnect",reconnectBeforeExit+1);
-     assert.deepEqual((await calls("rdp_reconnect")).at(-1),{id:"profile-1",bounds:normalBounds});
-     await page.waitForFunction(()=>document.getElementById("session-status").textContent==="已连接");
-     await page.evaluate(()=>window.fixture.fire("rdp-window-hidden"));
+      await waitForCall("rdp_reconnect",reconnectBeforeExit+1);
+       assert.deepEqual((await calls("rdp_reconnect")).at(-1),{id:"profile-1",bounds:normalBounds});
+       assert.equal((await calls("rdp_save_resolution")).length,resolutionSavesBeforeExit,"automatic fullscreen exit fit must not persist resolution");
+      await page.waitForFunction(()=>document.getElementById("session-status").textContent==="已连接");
+       const configBeforeResolution=await page.evaluate(()=>window.fixture.config());
+       const savesBeforeResolution=(await calls("save_config")).length;
+       if(viewport.width===1040&&devMode){
+        const savesBeforeManualFit=(await calls("rdp_save_resolution")).length;
+        await chooseResolution("#session-resolution-picker","fit");
+        await waitForCall("rdp_save_resolution",savesBeforeManualFit+1);
+        const fitRequest=(await calls("rdp_reconnect")).at(-1);
+        assert.equal(Object.hasOwn(fitRequest,"desktopSize"),false);
+        assert.deepEqual((await calls("rdp_save_resolution")).at(-1),{
+         id:"profile-1",desktopSize:{width:fitRequest.bounds.width,height:fitRequest.bounds.height},
+        },"picker fit saves the requested viewport size");
+       }
+       await checkResolutionChange({trigger:"#session-resolution-picker",value:"1920x1080",desktopSize:{width:1920,height:1080},surface:"#embedded-surface",label:"#session-resolution",id:"profile-1"});
+       const reconnectBeforeCustom=(await calls("rdp_reconnect")).length;
+       const savesBeforeCustom=(await calls("rdp_save_resolution")).length;
+      await chooseResolution("#session-resolution-picker","custom");
+      await page.locator("#rdp-resolution-width").fill("0");
+      await page.locator("#rdp-resolution-height").fill("900");
+      if(await page.locator("#rdp-resolution-apply").isEnabled())await page.locator("#rdp-resolution-apply").click();
+       assert.equal((await calls("rdp_reconnect")).length,reconnectBeforeCustom,"invalid custom resolution must not reconnect");
+       assert.equal((await calls("rdp_save_resolution")).length,savesBeforeCustom,"invalid custom resolution must not persist");
+      await page.locator("#rdp-resolution-width").fill("1600");
+      await page.locator("#rdp-resolution-apply").click();
+       await waitForCall("rdp_reconnect",reconnectBeforeCustom+1);
+       await waitForCall("rdp_save_resolution",savesBeforeCustom+1);
+      await page.locator("#rdp-resolution-dialog").waitFor({state:"hidden"});
+      assert.equal((await calls("rdp_reconnect")).length,reconnectBeforeCustom+1,"applying a valid custom resolution reconnects exactly once");
+      assert.deepEqual((await calls("rdp_reconnect")).at(-1),{id:"profile-1",bounds:await physicalBounds("#embedded-surface"),desktopSize:{width:1600,height:900}});
+      await page.waitForFunction(()=>document.getElementById("session-resolution").textContent==="1600 × 900");
+       assert.deepEqual((await calls("rdp_save_resolution")).at(-1),{id:"profile-1",desktopSize:{width:1600,height:900}});
+       assert.equal((await calls("rdp_save_resolution")).length,savesBeforeCustom+1,"custom resolution saves exactly once");
+       const configAfterResolution=await page.evaluate(()=>window.fixture.config());
+       const expectedConfig=structuredClone(configBeforeResolution);
+       Object.assign(expectedConfig.profiles.find(profile=>profile.id==="profile-1"),{width:1600,height:900});
+       assert.deepEqual(configAfterResolution,expectedConfig,"resolution picking updates only the target dimensions");
+       assert.equal((await calls("save_config")).length,savesBeforeResolution,"resolution picking uses the targeted save command");
+      await page.evaluate(()=>window.fixture.fire("rdp-window-hidden"));
      await page.waitForFunction(()=>window.fixture.calls.filter(([command])=>command==="present_embedded").at(-1)?.[1].bounds===null);
      await page.evaluate(()=>window.fixture.fire("rdp-window-shown"));
      await page.waitForFunction(()=>window.fixture.calls.filter(([command])=>command==="present_embedded").at(-1)?.[1].id==="profile-1");
@@ -384,11 +571,23 @@ try{
    assert.equal(await page.locator("#shortcut-label").textContent(),"Ctrl + Shift + K");
     const persisted=await page.evaluate(()=>window.fixture.config());
     const persistedProfile=persisted.profiles.find(profile=>profile.id==="profile-1");
-    assert.deepEqual({width:persistedProfile.width,height:persistedProfile.height},profileResolution,"saved resolution must remain unchanged");
+     assert.deepEqual({width:persistedProfile.width,height:persistedProfile.height},{width:1600,height:900},"manual resolution remains saved");
    assert.equal(persisted.silent_start,true);
    assert.equal(persisted.close_to_tray,false);
-    assert.equal(persisted.minimize_to_tray,false);
-    await page.locator("#settings-open").click();
+     assert.equal(persisted.minimize_to_tray,false);
+     await page.evaluate(groupId=>window.fixture.prepareRestore({selected_group:groupId,session_ids:["profile-1"],active_session:"profile-1",show_sessions:true}),group.id);
+     await page.reload();
+     await page.locator("#session-view").waitFor({state:"visible"});
+     await page.evaluate(()=>window.fixture.fire("rdp-window-shown"));
+     await waitForCall("connect_embedded");
+     const restoredAfterResolution=(await calls("connect_embedded"))[0];
+     assert.equal(restoredAfterResolution.profile.id,"profile-1");
+     assert.deepEqual({width:restoredAfterResolution.profile.width,height:restoredAfterResolution.profile.height},{width:1600,height:900},"restored connection uses the manually saved resolution");
+     await page.locator("#back-connections").click();
+     await page.locator("#settings-open").click();
+     await page.locator(`#${resolutionPanel.replace("panel","tab")}`).click();
+     assert.equal(await page.locator("#default-width").inputValue(),"1600");
+     assert.equal(await page.locator("#default-height").inputValue(),"900");
     await settingsTab("startup").click();
     assert.equal(await page.locator("#autostart").isChecked(),true);
     assert.equal(await page.locator("#silent-start").isChecked(),true);
@@ -401,13 +600,31 @@ try{
    await page.locator("#view-list").click();
    await page.waitForFunction(()=>window.fixture.config().view_mode==="list");
    assert.equal(await page.locator("#view-list").getAttribute("aria-pressed"),"true");
-   await editProfile("现有连接");
+    await editProfile("现有连接");
+    for(const [name,checked] of [["redirect_clipboard",false],["redirect_drives",false],["redirect_printers",true],["redirect_smart_cards",true]])
+     assert.equal(await editorField(name).isChecked(),checked,`${name} survives reopening`);
+     for(const [name,value] of [["scale_percent","125"],["color_depth","16"],["width","1600"],["height","900"]])
+     assert.equal(await editorField(name).inputValue(),value,`${name} survives reopening`);
+    await openSshEditor();
+    for(const [name,value] of [["ssh_port","2222"],["ssh_username","ssh-user"],["ssh_identity_file","C:\\keys\\id_ed25519"],["ssh_certificate_file","C:\\keys\\id_ed25519-cert.pub"],["ssh_password",""]])
+     assert.equal(await editorField(name).inputValue(),value,`${name} survives reload`);
+    assert.equal(await page.locator("#forget-ssh-credential-label").isVisible(),true);
    assert.equal(await page.locator("[name=password]").inputValue(),"");
    await page.locator("[name=forget_credential]").check();
    await page.locator("#save").click();
    await page.locator("#editor-dialog").waitFor({state:"hidden"});
    assert.deepEqual((await calls("save_config")).at(-1).credential,{action:"remove",id:"profile-1"});
    assert.deepEqual(await page.evaluate(()=>window.fixture.credentials()),[]);
+   assert.deepEqual(await page.evaluate(()=>window.fixture.sshCredentials()),["profile-1"],"removing the RDP credential must retain the SSH credential");
+   await editProfile("现有连接");
+   await openSshEditor();
+   assert.equal(await page.locator("#forget-credential-label").isVisible(),false);
+   assert.equal(await page.locator("#forget-ssh-credential-label").isVisible(),true);
+   await editorField("forget_ssh_credential").check();
+   await page.locator("#save").click();
+   await page.locator("#editor-dialog").waitFor({state:"hidden"});
+   assert.deepEqual((await calls("save_config")).at(-1).credentials,[{kind:"ssh",action:"remove",id:"profile-1"}]);
+   assert.deepEqual(await page.evaluate(()=>window.fixture.sshCredentials()),[]);
    for(const args of await calls("save_workspace")){
     assert.deepEqual(Object.keys(args.workspace).sort(),["active_session","selected_group","session_ids","show_sessions"]);
     assert.ok(!JSON.stringify(args).includes("placeholder"));
@@ -438,7 +655,7 @@ try{
       config.groups=[{id:"group-a",name:"排序甲"},{id:"group-b",name:"排序乙"},{id:"group-c",name:"排序丙"}];
       config.profiles=[
        {...base,id:"sort-1",name:"排序连接一",group_id:"group-a"},
-       {...base,id:"sort-2",name:"排序连接二",group_id:"group-b"},
+        {...base,id:"sort-2",name:"排序连接二",group_id:"group-b",width:null,height:null,advanced:{}},
        {...base,id:"sort-3",name:"排序连接三",group_id:"group-a"},
        {...base,id:"sort-4",name:"排序连接四",group_id:null},
        {...base,id:"sort-5",name:"排序连接五",group_id:"group-a"}
@@ -546,15 +763,40 @@ try{
      await sortItem("profiles","sort-5").waitFor();
      assert.deepEqual(await order("profiles"),["sort-5","sort-1","sort-2","sort-4","sort-3"],"profile order survives reload");
 
-     await sortItem("profiles","sort-5").getByRole("button",{name:"连接 排序连接五"}).click();
+     await sortItem("profiles","sort-5").getByRole("button",{name:"连接 排序连接五",exact:true}).click();
      await page.waitForFunction(()=>document.getElementById("session-status").textContent==="已连接");
      assert.deepEqual(await page.locator("#session-group option").evaluateAll(options=>options.map(option=>option.value)),["all","ungrouped","group-c","group-a","group-b"]);
      saveCount=(await calls("save_config")).length;
       await dragBefore("session-list","sort-5","sort-1",{feedback:false});
      assert.equal((await calls("save_config")).length,saveCount,"session drag cannot cross activity sections");
-      await dragBefore("session-list","sort-3","sort-1");
-      await waitForOrder("profiles",["sort-5","sort-3","sort-1","sort-2","sort-4"]);
-      assert.equal(await sortItem("session-list","sort-5").locator(".session-list-item").getAttribute("aria-current"),"true");
+       await dragBefore("session-list","sort-3","sort-1");
+       await waitForOrder("profiles",["sort-5","sort-3","sort-1","sort-2","sort-4"]);
+       assert.equal(await sortItem("session-list","sort-5").locator(".session-list-item").getAttribute("aria-current"),"true");
+
+       // A filtered pending target must connect without modifying saved profiles.
+       const profilesBeforePending=await page.evaluate(()=>window.fixture.config().profiles);
+       await page.locator("#session-group").selectOption("group-b");
+       assert.equal(await sortItem("session-list","sort-5").count(),0);
+       assert.equal(await sortItem("session-list","sort-2").count(),1);
+       assert.equal(await sortItem("session-list","sort-2").locator(".session-list-item small").first().textContent(),"待连接");
+       const connectionsBeforePending=(await calls("connect_embedded")).length;
+       await sortItem("session-list","sort-2").locator(".session-list-item").click();
+       await waitForCall("connect_embedded",connectionsBeforePending+1);
+       const pendingConnection=(await calls("connect_embedded")).at(-1);
+       assert.equal(pendingConnection.profile.id,"sort-2");
+       assert.deepEqual({width:pendingConnection.profile.width,height:pendingConnection.profile.height},{width:null,height:null},"pending target inherits the global resolution in the backend");
+       await sortItem("session-list","sort-2").locator(".session-dot.online").waitFor();
+       assert.deepEqual(await page.evaluate(()=>window.fixture.config().profiles),profilesBeforePending,"connecting a pending target preserves the saved list");
+       await page.getByRole("tab",{name:"排序连接五",exact:true}).click();
+       await page.waitForFunction(()=>document.querySelector('#session-tabs [aria-selected="true"]')?.textContent.includes("排序连接五"));
+       const disconnectsBeforeClose=(await calls("disconnect_embedded")).length;
+       await page.getByRole("button",{name:"关闭会话 排序连接二",exact:true}).click();
+       await waitForCall("disconnect_embedded",disconnectsBeforeClose+1);
+       assert.deepEqual((await calls("disconnect_embedded")).at(-1),{id:"sort-2"},"the close button disconnects its own target");
+       await page.waitForFunction(()=>!Array.from(document.querySelectorAll('#session-tabs [role="tab"]')).some(tab=>tab.textContent.includes("排序连接二")));
+       assert.equal(await page.getByRole("tab",{name:"排序连接五",exact:true}).getAttribute("aria-selected"),"true","closing a background tab keeps the active tab");
+       assert.deepEqual(await page.evaluate(()=>window.fixture.config().profiles),profilesBeforePending,"closing a session preserves the saved list");
+       await page.locator("#session-group").selectOption("all");
 
       if(viewport.width===1040&&devMode){
        await page.locator("#back-connections").click();
@@ -595,7 +837,8 @@ try{
        assert.deepEqual(bulkSave.credentials.map(entry=>entry.password),["fixture-secret-a","fixture-secret-b"]);
        assert.ok(!JSON.stringify(bulkSave.config).includes("fixture-secret"));
        assert.deepEqual(bulkSave.config.profiles.slice(-2).map(profile=>[profile.host,profile.port]),[["bulk-a.example",3389],["bulk-b.example",3390]]);
-       assert.equal(await page.locator("#bulk-urls").inputValue(),"");
+       assert.deepEqual(bulkSave.config.profiles.slice(-2).map(profile=>profile.advanced.color_depth),[16,16]);
+        await page.waitForFunction(()=>document.getElementById("bulk-urls").value==="");
 
        const [download]=await Promise.all([page.waitForEvent("download"),page.locator("#export-connections").click()]);
        const chunks=[];
@@ -662,7 +905,8 @@ try{
      await page.locator("#detached-reconnect").click();
      await waitForCall("rdp_reconnect");
      await page.waitForFunction(()=>!document.getElementById("detached-reconnect").disabled);
-      assert.deepEqual((await calls("rdp_reconnect")).at(-1),{bounds:resizedDetachedBounds});
+       assert.deepEqual((await calls("rdp_reconnect")).at(-1),{bounds:resizedDetachedBounds});
+       assert.equal((await calls("rdp_save_resolution")).length,0,"detached viewport reconnect must not persist resolution");
       await page.waitForFunction(size=>document.getElementById("detached-resolution").textContent===`${size.width} × ${size.height}`,resizedDetachedBounds);
      assert.equal((await calls("connect_embedded")).length,0,"detached reconnect must not create a new control");
      assert.equal((await calls("disconnect_embedded")).length,0,"detached reconnect must not destroy the control");
@@ -675,7 +919,8 @@ try{
       const detachedFullscreenBounds={x:0,y:0,width:Math.round(viewport.width*1.5),height:Math.round(viewport.height*1.5)};
       assert.deepEqual(await physicalBounds("#detached-surface"),detachedFullscreenBounds);
       await waitForCall("rdp_reconnect",detachedReconnectBeforeFullscreen+1);
-      assert.deepEqual((await calls("rdp_reconnect")).at(-1),{bounds:detachedFullscreenBounds});
+       assert.deepEqual((await calls("rdp_reconnect")).at(-1),{bounds:detachedFullscreenBounds});
+       assert.equal((await calls("rdp_save_resolution")).length,0,"detached automatic fullscreen fit must not persist resolution");
       await page.locator("#fullscreen-menu-toggle").click();
       assert.equal(await page.locator("#fullscreen-menu").isVisible(),true);
       await page.waitForFunction(()=>window.fixture.calls.filter(([command])=>command==="present_detached").at(-1)?.[1].overlay?.height>60);
@@ -696,9 +941,32 @@ try{
       await page.locator("#fullscreen-exit").click();
       await page.waitForFunction(()=>document.getElementById("detached-fullscreen").getAttribute("aria-pressed")==="false");
       assert.deepEqual((await calls("rdp_fullscreen")).at(-1),{fullscreen:false});
-      await waitForCall("rdp_reconnect",detachedReconnectBeforeExit+1);
-      assert.deepEqual((await calls("rdp_reconnect")).at(-1),{bounds:detachedNormalBounds});
-     await page.evaluate(()=>window.fixture.setStatus({state:"disconnected"}));
+       await waitForCall("rdp_reconnect",detachedReconnectBeforeExit+1);
+        assert.deepEqual((await calls("rdp_reconnect")).at(-1),{bounds:detachedNormalBounds});
+        assert.equal((await calls("rdp_save_resolution")).length,0,"detached fullscreen exit fit must not persist resolution");
+        await checkResolutionChange({trigger:"#detached-resolution-picker",value:"1920x1080",desktopSize:{width:1920,height:1080},surface:"#detached-surface",label:"#detached-resolution",profileId:"sort-1"});
+        const detachedReconnectBeforeCustom=(await calls("rdp_reconnect")).length;
+        const detachedSavesBeforeCustom=(await calls("rdp_save_resolution")).length;
+       await chooseResolution("#detached-resolution-picker","custom");
+       await page.locator("#rdp-resolution-width").fill("1600");
+       await page.locator("#rdp-resolution-height").fill("0");
+       if(await page.locator("#rdp-resolution-apply").isEnabled())await page.locator("#rdp-resolution-apply").click();
+        assert.equal((await calls("rdp_reconnect")).length,detachedReconnectBeforeCustom,"invalid detached custom resolution must not reconnect");
+        assert.equal((await calls("rdp_save_resolution")).length,detachedSavesBeforeCustom,"invalid detached resolution must not persist");
+       await page.locator("#rdp-resolution-height").fill("900");
+       await page.locator("#rdp-resolution-apply").click();
+        await waitForCall("rdp_reconnect",detachedReconnectBeforeCustom+1);
+        await waitForCall("rdp_save_resolution",detachedSavesBeforeCustom+1);
+       await page.locator("#rdp-resolution-dialog").waitFor({state:"hidden"});
+       assert.equal((await calls("rdp_reconnect")).length,detachedReconnectBeforeCustom+1);
+       assert.deepEqual((await calls("rdp_reconnect")).at(-1),{bounds:await physicalBounds("#detached-surface"),desktopSize:{width:1600,height:900}});
+       await page.waitForFunction(()=>document.getElementById("detached-resolution").textContent==="1600 × 900");
+        assert.deepEqual((await calls("rdp_save_resolution")).at(-1),{desktopSize:{width:1600,height:900}});
+        assert.equal((await calls("rdp_save_resolution")).length,detachedSavesBeforeCustom+1,"detached custom resolution saves exactly once");
+        const detachedProfile=await page.evaluate(()=>window.fixture.config().profiles.find(profile=>profile.id==="sort-1"));
+        assert.deepEqual({width:detachedProfile.width,height:detachedProfile.height},{width:1600,height:900},"detached manual resolution updates the profile");
+        assert.equal((await calls("save_config")).length,0,"detached resolution picking uses the targeted save command");
+      await page.evaluate(()=>window.fixture.setStatus({state:"disconnected"}));
      await page.waitForFunction(()=>document.getElementById("detached-status").textContent==="已断开");
      await page.waitForFunction(()=>window.fixture.calls.filter(([command])=>command==="present_detached").at(-1)?.[1].bounds===null);
      await page.locator("#detached-reattach").click();

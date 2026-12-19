@@ -11,10 +11,15 @@ const message = document.getElementById("detached-message");
 const fullscreenButton = document.getElementById("detached-fullscreen");
 const reconnectButton = document.getElementById("detached-reconnect");
 const reattachButton = document.getElementById("detached-reattach");
+const resolutionDialog = document.getElementById("rdp-resolution-dialog");
 let ready = false;
 let connectionState = "connecting";
 let fullscreen = false;
 let reconnecting = false;
+let reconnectVersion = 0;
+let reconnectSize = null;
+let resolutionSaveError = "";
+let dialogOpening = false;
 let frame = 0;
 let surfaceQueue = Promise.resolve();
 let fitPending = false;
@@ -32,7 +37,9 @@ function viewportBounds() {
   return { x: left, y: top, width: right - left, height: bottom - top };
 }
 function bounds() {
-  return ready && connectionState !== "disconnected" ? viewportBounds() : null;
+  if (!ready || connectionState === "disconnected" || dialogOpening || resolutionDialog.open)
+    return null;
+  return viewportBounds();
 }
 function overlayBounds() {
   const rect = document
@@ -64,9 +71,9 @@ function enqueueSurface(action) {
 function syncSurface() {
   if (!ready) {
     document.getElementById("fullscreen-controls").hidden = true;
-    return;
+    return Promise.resolve();
   }
-  void enqueueSurface(() => {
+  return enqueueSurface(() => {
     if (ready) {
       const currentBounds = bounds();
       const controls = document.getElementById("fullscreen-controls");
@@ -83,11 +90,11 @@ function syncSurface() {
         ...(overlay && { overlay }),
       });
     }
-  }).catch(() => {});
+  });
 }
 function scheduleSurface() {
   cancelAnimationFrame(frame);
-  frame = requestAnimationFrame(syncSurface);
+  frame = requestAnimationFrame(() => void syncSurface().catch(() => {}));
 }
 function showFullscreen(value) {
   const changed = fullscreen !== Boolean(value);
@@ -110,34 +117,40 @@ async function setFullscreen(desired) {
   }
 }
 async function refreshStatus() {
+  const version = reconnectVersion;
   try {
     const status = await invoke("detached_status");
-    if (reconnecting) return;
+    if (reconnecting || version !== reconnectVersion) return;
     const refreshSurface =
       ready !== status.ready || connectionState !== status.state;
     nameLabel.textContent = status.name || "远程桌面";
     ready = status.ready;
-    reconnectButton.disabled = !ready || status.state === "connecting";
     connectionState = status.state;
+    updateReconnectButtons();
     showFullscreen(status.fullscreen);
     if (fitPending && connectionState === "connected") scheduleFit();
+    if (connectionState !== "connecting") reconnectSize = null;
+    const progress = reconnectSize && formatReconnectProgress(reconnectSize);
+    const saveFailure = resolutionSaveError && "分辨率保存失败";
+    showFullscreenResolutionProgress(progress || saveFailure);
     statusLabel.textContent =
+      progress || saveFailure ||
       { connected: "已连接", connecting: "正在连接", disconnected: "已断开" }[
         status.state
       ] || "正在准备";
     message.textContent =
       connectionState === "disconnected"
         ? "远程桌面连接已断开。"
-        : "正在准备远程桌面…";
+        : progress || "正在准备远程桌面…";
     if (refreshSurface) scheduleSurface();
     const size =
       ready && status.state === "connected"
         ? await invoke("rdp_desktop_size", {}).catch(() => null)
         : null;
-    if (!reconnecting && connectionState === status.state) {
+    if (!reconnecting && version === reconnectVersion && connectionState === status.state) {
       for (const label of [resolutionLabel, fullscreenResolutionLabel]) {
         label.hidden = !size;
-        label.textContent = size ? `${size.width} × ${size.height}` : "";
+        label.textContent = size ? formatDesktopSize(size) : "";
       }
     }
   } catch (error) {
@@ -145,37 +158,79 @@ async function refreshStatus() {
   }
 }
 fullscreenButton.onclick = () => void setFullscreen(!fullscreen);
-async function reconnect() {
-  if (!ready || reconnecting) return;
+function updateReconnectButtons() {
+  reconnectButton.disabled = !ready || reconnecting || connectionState === "connecting";
+  document.getElementById("fullscreen-reconnect").disabled = reconnectButton.disabled;
+  setResolutionPickerDisabled(reconnectButton.disabled);
+}
+async function reconnect(selection) {
+  if (!ready || reconnecting || (selection && connectionState === "connecting")) return;
   const currentBounds = viewportBounds();
   if (!currentBounds) {
     statusLabel.textContent = "远程桌面区域不可用。";
     return;
   }
+  if (selection) {
+    fitPending = false;
+    clearTimeout(fitTimer);
+    resolutionSaveError = statusLabel.title = "";
+  }
+  const desktopSize = selection?.desktopSize;
   reconnecting = true;
-  reconnectButton.disabled = true;
+  reconnectVersion++;
+  updateReconnectButtons();
   fullscreenButton.disabled = true;
   reattachButton.disabled = true;
-  statusLabel.textContent = "正在重新连接";
+  const progress = formatReconnectProgress(desktopSize ?? fitDesktopSize(currentBounds));
+  showFullscreenResolutionProgress(progress);
+  statusLabel.textContent = message.textContent = progress;
   resolutionLabel.hidden = true;
   fullscreenResolutionLabel.hidden = true;
   try {
     const size = await enqueueSurface(() =>
-      invoke("rdp_reconnect", { bounds: currentBounds }),
+      invoke("rdp_reconnect", { bounds: currentBounds, ...(desktopSize && { desktopSize }) }),
     );
     connectionState = "connecting";
-    statusLabel.textContent = `正在重新连接：${size.width} × ${size.height}`;
+    reconnectSize = size;
+    const progress = formatReconnectProgress(size);
+    showFullscreenResolutionProgress(progress);
+    statusLabel.textContent = message.textContent = progress;
+    if (selection) {
+      try {
+        await invoke("rdp_save_resolution", { desktopSize: size });
+      } catch (error) {
+        resolutionSaveError = statusLabel.title = String(error);
+        statusLabel.textContent = "分辨率保存失败";
+      }
+    }
   } catch (error) {
+    showFullscreenResolutionProgress("");
     statusLabel.textContent = String(error);
   } finally {
     reconnecting = false;
-    reconnectButton.disabled = !ready || connectionState === "connecting";
+    updateReconnectButtons();
     fullscreenButton.disabled = false;
     reattachButton.disabled = false;
     scheduleSurface();
   }
 }
 reconnectButton.onclick = () => void reconnect();
+const setResolutionPickerDisabled = bindResolutionPicker(
+  async (dialog) => {
+    dialogOpening = true;
+    try {
+      await syncSurface();
+      dialog.showModal();
+    } catch (error) {
+      statusLabel.textContent = String(error);
+      scheduleSurface();
+    } finally {
+      dialogOpening = false;
+    }
+  },
+  () => (selection) => void reconnect(selection),
+);
+resolutionDialog.addEventListener("close", scheduleSurface);
 function requestFit() {
   fitPending = true;
   scheduleFit();
@@ -188,7 +243,8 @@ function scheduleFit() {
       !ready ||
       connectionState !== "connected" ||
       reconnecting ||
-      document.hidden
+      dialogOpening ||
+      resolutionDialog.open
     )
       return;
     const currentBounds = viewportBounds();
@@ -198,7 +254,8 @@ function scheduleFit() {
       !fitPending ||
       connectionState !== "connected" ||
       reconnecting ||
-      document.hidden
+      dialogOpening ||
+      resolutionDialog.open
     )
       return;
     const latest = viewportBounds();
@@ -211,8 +268,7 @@ function scheduleFit() {
       return;
     }
     fitPending = false;
-    const width = Math.min(8192, Math.max(200, currentBounds.width));
-    const height = Math.min(8192, Math.max(200, currentBounds.height));
+    const { width, height } = fitDesktopSize(currentBounds);
     if (!size || size.width !== width || size.height !== height)
       await reconnect();
   }, 350);
@@ -226,6 +282,7 @@ reattachButton.onclick = async () => {
   }
 };
 document.addEventListener("keydown", (event) => {
+  if (dialogOpening || resolutionDialog.open) return;
   if (event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey && event.key.toLowerCase() === "p") {
     event.preventDefault();
     void invoke("rdp_open_search").catch((error) => { statusLabel.textContent = String(error); });
@@ -292,7 +349,7 @@ window.addEventListener("focus", () => {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     cancelAnimationFrame(frame);
-    syncSurface();
+    void syncSurface().catch(() => {});
   } else scheduleSurface();
 });
 const observer = new ResizeObserver(scheduleSurface);

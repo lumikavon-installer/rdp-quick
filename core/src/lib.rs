@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub const DEFAULT_DESKTOP_WIDTH: u16 = 1366;
+pub const DEFAULT_DESKTOP_HEIGHT: u16 = 768;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Advanced {
     pub terminal: bool,
@@ -13,6 +16,34 @@ pub struct Advanced {
     pub av1: bool,
     pub font_antialias: bool,
     pub audio_capture: bool,
+    pub redirect_clipboard: bool,
+    pub redirect_printers: bool,
+    pub redirect_smart_cards: bool,
+    pub redirect_drives: bool,
+    pub scale_percent: u16,
+    pub color_depth: u8,
+}
+
+impl Default for Advanced {
+    fn default() -> Self {
+        Self {
+            terminal: false,
+            show_after_login: false,
+            true_color: false,
+            lan_profile: false,
+            throughput_optimized: false,
+            avc444: false,
+            av1: false,
+            font_antialias: false,
+            audio_capture: false,
+            redirect_clipboard: true,
+            redirect_printers: false,
+            redirect_smart_cards: false,
+            redirect_drives: true,
+            scale_percent: 100,
+            color_depth: 32,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -116,6 +147,12 @@ impl Profile {
             (Some(w), Some(h)) if (1..=8192).contains(&w) && (1..=8192).contains(&h) => {}
             _ => return Err("宽和高须同时填写，范围均为 1–8192。".into()),
         }
+        if !(100..=500).contains(&self.advanced.scale_percent) {
+            return Err("缩放比例须为 100%–500%。".into());
+        }
+        if !matches!(self.advanced.color_depth, 15 | 16 | 24 | 32) {
+            return Err("颜色深度须为 15、16、24 或 32 位。".into());
+        }
         if self.engine == Engine::Rdpc && self.user.is_empty() {
             return Err("rdpc 模式需要用户名。".into());
         }
@@ -133,11 +170,26 @@ impl Profile {
     }
     pub fn mstsc_file(&self) -> Result<String, String> {
         let p = self.clone().checked()?;
+        let advanced = &p.advanced;
         let mut s = format!(
-            "full address:s:{}\r\nscreen mode id:i:{}\r\nuse multimon:i:{}\r\nauthentication level:i:1\r\nenablecredsspsupport:i:1\r\nprompt for credentials:i:1\r\nredirectclipboard:i:0\r\nredirectprinters:i:0\r\ndrivestoredirect:s:\r\n",
+            "full address:s:{}\r\nscreen mode id:i:{}\r\nuse multimon:i:{}\r\n\
+             authentication level:i:1\r\nenablecredsspsupport:i:1\r\nprompt for credentials:i:1\r\n\
+             desktopwidth:i:{}\r\ndesktopheight:i:{}\r\nsession bpp:i:{}\r\ndesktopscalefactor:i:{}\r\n\
+             redirectclipboard:i:{}\r\nredirectprinters:i:{}\r\nredirectsmartcards:i:{}\r\n\
+             drivestoredirect:s:{}\r\nallow font smoothing:i:{}\r\naudiocapturemode:i:{}\r\n",
             p.endpoint(),
             if p.fullscreen { 2 } else { 1 },
-            u8::from(p.multimon)
+            u8::from(p.multimon),
+            p.width.unwrap_or(DEFAULT_DESKTOP_WIDTH),
+            p.height.unwrap_or(DEFAULT_DESKTOP_HEIGHT),
+            advanced.color_depth,
+            advanced.scale_percent,
+            u8::from(advanced.redirect_clipboard),
+            u8::from(advanced.redirect_printers),
+            u8::from(advanced.redirect_smart_cards),
+            if advanced.redirect_drives { "*" } else { "" },
+            u8::from(advanced.font_antialias),
+            u8::from(advanced.audio_capture),
         );
         if !p.user.is_empty() {
             let user = if p.domain.is_empty() {
@@ -146,9 +198,6 @@ impl Profile {
                 format!("{}\\{}", p.domain, p.user)
             };
             s.push_str(&format!("username:s:{user}\r\n"));
-        }
-        if let (Some(w), Some(h)) = (p.width, p.height) {
-            s.push_str(&format!("desktopwidth:i:{w}\r\ndesktopheight:i:{h}\r\n"));
         }
         Ok(s)
     }
@@ -265,7 +314,67 @@ mod tests {
         assert!(x.contains("username:s:office\\alice\r\n"));
         assert!(x.contains("authentication level:i:1\r\n"));
         assert!(x.contains("screen mode id:i:2\r\n"));
+        for line in [
+            "desktopwidth:i:1920\r\n",
+            "desktopheight:i:1080\r\n",
+            "session bpp:i:32\r\n",
+            "desktopscalefactor:i:100\r\n",
+            "redirectclipboard:i:1\r\n",
+            "redirectprinters:i:0\r\n",
+            "redirectsmartcards:i:0\r\n",
+            "drivestoredirect:s:*\r\n",
+        ] {
+            assert!(x.contains(line), "{line:?}");
+        }
         assert!(!x.contains("password"));
+    }
+    #[test]
+    fn mstsc_custom_options_with_default_resolution() {
+        let mut profile = p();
+        profile.width = None;
+        profile.height = None;
+        profile.advanced = Advanced {
+            redirect_clipboard: false,
+            redirect_printers: true,
+            redirect_smart_cards: true,
+            redirect_drives: false,
+            scale_percent: 175,
+            color_depth: 24,
+            font_antialias: true,
+            audio_capture: true,
+            ..Advanced::default()
+        };
+        let rdp = profile.mstsc_file().unwrap();
+        for line in [
+            "desktopwidth:i:1366\r\n",
+            "desktopheight:i:768\r\n",
+            "session bpp:i:24\r\n",
+            "desktopscalefactor:i:175\r\n",
+            "redirectclipboard:i:0\r\n",
+            "redirectprinters:i:1\r\n",
+            "redirectsmartcards:i:1\r\n",
+            "drivestoredirect:s:\r\n",
+            "allow font smoothing:i:1\r\n",
+            "audiocapturemode:i:1\r\n",
+        ] {
+            assert!(rdp.contains(line), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn validates_color_depth_and_scale() {
+        let mut profile = p();
+        for depth in [15, 16, 24, 32] {
+            profile.advanced.color_depth = depth;
+            assert!(profile.clone().checked().is_ok());
+        }
+        profile.advanced.color_depth = 8;
+        assert!(profile.clone().checked().is_err());
+        profile.advanced.color_depth = 32;
+        for (scale, valid) in [(99, false), (100, true), (500, true), (501, false)] {
+            profile.advanced.scale_percent = scale;
+            assert_eq!(profile.clone().checked().is_ok(), valid);
+        }
     }
     #[test]
     fn rejects_injection_and_malformed_dimensions() {

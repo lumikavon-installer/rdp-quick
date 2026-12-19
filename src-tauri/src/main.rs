@@ -1,8 +1,11 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use rdp_quick_core::{Engine, Profile, valid_id, valid_text};
+use rdp_quick_core::{
+    DEFAULT_DESKTOP_HEIGHT, DEFAULT_DESKTOP_WIDTH, Engine, Profile, valid_id, valid_text,
+};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -27,6 +30,10 @@ mod control;
 mod credentials;
 #[cfg(windows)]
 mod display;
+#[cfg(windows)]
+mod mstsc;
+#[cfg(windows)]
+mod ssh;
 mod sync;
 mod workspace;
 #[cfg(windows)]
@@ -36,6 +43,7 @@ type Bounds = serde_json::Value;
 use workspace::{Workspace, WorkspaceStore};
 
 const DEFAULT_OPEN_SHORTCUT: &str = "Alt+Shift+R";
+const MAX_CONFIG_BYTES: usize = 262144;
 const CHINESE_NAME: &str = "RDP快速连接";
 const ENGLISH_NAME: &str = "rdp-quick";
 
@@ -81,10 +89,74 @@ enum ViewMode {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub(crate) struct SshSettings {
+    pub(crate) port: u16,
+    pub(crate) username: String,
+    pub(crate) identity_file: String,
+    pub(crate) certificate_file: String,
+}
+
+impl Default for SshSettings {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl SshSettings {
+    const DEFAULT: Self = Self {
+        port: 22,
+        username: String::new(),
+        identity_file: String::new(),
+        certificate_file: String::new(),
+    };
+
+    fn validate(&mut self) -> Result<(), String> {
+        if self.port == 0 {
+            return Err("SSH 端口须为 1–65535。".into());
+        }
+        if !valid_text(&self.username, 128)
+            || !valid_text(&self.identity_file, 1024)
+            || !valid_text(&self.certificate_file, 1024)
+        {
+            return Err("SSH 用户名或文件路径无效或过长。".into());
+        }
+        self.username = self.username.trim().to_owned();
+        for path in [&mut self.identity_file, &mut self.certificate_file] {
+            if path.trim().is_empty() {
+                path.clear();
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn effective_username<'a>(&'a self, profile: &'a Profile) -> &'a str {
+        if self.username.is_empty() {
+            &profile.user
+        } else {
+            &self.username
+        }
+    }
+
+    #[cfg(windows)]
+    fn has_key_auth(&self) -> bool {
+        !self.identity_file.is_empty() || !self.certificate_file.is_empty()
+    }
+
+    #[cfg(windows)]
+    fn endpoint<'a>(&'a self, profile: &'a Profile) -> (&'a str, u16, &'a str) {
+        (&profile.host, self.port, self.effective_username(profile))
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct Config {
     profiles: Vec<Profile>,
+    ssh_profiles: BTreeMap<String, SshSettings>,
     groups: Vec<Group>,
     default_id: Option<String>,
+    default_width: u16,
+    default_height: u16,
     view_mode: ViewMode,
     sidebar_width: u16,
     #[serde(rename = "rdpc_path", skip_serializing)]
@@ -99,8 +171,11 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             profiles: Vec::new(),
+            ssh_profiles: BTreeMap::new(),
             groups: Vec::new(),
             default_id: None,
+            default_width: DEFAULT_DESKTOP_WIDTH,
+            default_height: DEFAULT_DESKTOP_HEIGHT,
             view_mode: ViewMode::List,
             sidebar_width: 225,
             _legacy_client_path: serde::de::IgnoredAny,
@@ -113,6 +188,17 @@ impl Default for Config {
     }
 }
 impl Config {
+    fn ssh_settings(&self, id: &str) -> &SshSettings {
+        static DEFAULTS: SshSettings = SshSettings::DEFAULT;
+        self.ssh_profiles.get(id).unwrap_or(&DEFAULTS)
+    }
+
+    #[cfg(any(windows, test))]
+    fn apply_desktop_defaults(&self, profile: &mut Profile) {
+        profile.width.get_or_insert(self.default_width);
+        profile.height.get_or_insert(self.default_height);
+    }
+
     fn registered_panel_shortcut(&self) -> Result<Option<Shortcut>, String> {
         self.panel_shortcut_enabled
             .then(|| panel_shortcut(&self.open_shortcut))
@@ -125,6 +211,11 @@ impl Config {
             || !(130..=620).contains(&self.sidebar_width)
         {
             return Err("配置超出允许范围。".into());
+        }
+        if !(200..=8192).contains(&self.default_width)
+            || !(200..=8192).contains(&self.default_height)
+        {
+            return Err("默认分辨率的宽和高须为 200–8192。".into());
         }
         self.open_shortcut = self.open_shortcut.trim().to_owned();
         panel_shortcut(&self.open_shortcut)?;
@@ -156,6 +247,10 @@ impl Config {
             .collect::<Result<Vec<_>, _>>()?;
         if !self.profiles.iter().all(|p| ids.insert(p.id.as_str())) {
             return Err("连接 ID 重复。".into());
+        }
+        self.ssh_profiles.retain(|id, _| ids.contains(id.as_str()));
+        for settings in self.ssh_profiles.values_mut() {
+            settings.validate()?;
         }
         if self.profiles.iter().any(|p| {
             p.group_id
@@ -220,6 +315,7 @@ struct Status {
     tray_ready: bool,
     dev_mode: bool,
     saved_password_ids: Vec<String>,
+    saved_ssh_password_ids: Vec<String>,
     workspace: Workspace,
     window_visible: bool,
 }
@@ -266,9 +362,12 @@ fn load(path: &Path) -> Result<Config, String> {
         Err(e) => return Err(e.to_string()),
     };
     let mut data = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(file, 262145), &mut data)
-        .map_err(|e| e.to_string())?;
-    if data.len() > 262144 {
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, MAX_CONFIG_BYTES as u64 + 1),
+        &mut data,
+    )
+    .map_err(|e| e.to_string())?;
+    if data.len() > MAX_CONFIG_BYTES {
         return Err("现有配置超出大小限制。".into());
     }
     serde_json::from_slice::<Config>(&data)
@@ -277,10 +376,13 @@ fn load(path: &Path) -> Result<Config, String> {
 }
 
 fn store(path: &Path, config: &Config) -> Result<(), String> {
+    let data = serde_json::to_vec_pretty(config).map_err(|e| e.to_string())?;
+    if data.len() > MAX_CONFIG_BYTES {
+        return Err("配置超出大小限制。".into());
+    }
     let parent = path.parent().ok_or("无法定位本地配置目录。")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let temp = parent.join(format!("settings-{}.tmp", nonce()));
-    let data = serde_json::to_vec_pretty(config).map_err(|e| e.to_string())?;
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -300,9 +402,32 @@ fn store(path: &Path, config: &Config) -> Result<(), String> {
 
 #[tauri::command]
 fn status(app: AppHandle, s: State<AppState>) -> Result<Status, String> {
-    let (config, config_revision) = {
+    let (config, config_revision, saved_password_ids, saved_ssh_password_ids) = {
         let config = s.config.lock().map_err(|_| "配置暂不可用。")?;
-        (config.clone(), s.config_revision.load(Ordering::Relaxed))
+        #[cfg(windows)]
+        let (saved_password_ids, saved_ssh_password_ids) = {
+            let mut saved_password_ids = Vec::new();
+            let mut saved_ssh_password_ids = Vec::new();
+            for profile in &config.profiles {
+                if credentials::read(profile).is_ok_and(|secret| secret.is_some()) {
+                    saved_password_ids.push(profile.id.clone());
+                }
+                if credentials::read_ssh(profile, config.ssh_settings(&profile.id))
+                    .is_ok_and(|secret| secret.is_some())
+                {
+                    saved_ssh_password_ids.push(profile.id.clone());
+                }
+            }
+            (saved_password_ids, saved_ssh_password_ids)
+        };
+        #[cfg(not(windows))]
+        let (saved_password_ids, saved_ssh_password_ids) = (Vec::new(), Vec::new());
+        (
+            config.clone(),
+            s.config_revision.load(Ordering::Relaxed),
+            saved_password_ids,
+            saved_ssh_password_ids,
+        )
     };
     let global_shortcuts = app.global_shortcut();
     let mut shortcuts = Vec::new();
@@ -321,15 +446,6 @@ fn status(app: AppHandle, s: State<AppState>) -> Result<Status, String> {
     if global_shortcuts.is_registered(quick_connect_shortcut()) {
         shortcuts.push("Ctrl + Alt + F10".into());
     }
-    #[cfg(windows)]
-    let saved_password_ids = config
-        .profiles
-        .iter()
-        .filter(|profile| credentials::read(profile).is_ok_and(|secret| secret.is_some()))
-        .map(|profile| profile.id.clone())
-        .collect();
-    #[cfg(not(windows))]
-    let saved_password_ids = Vec::new();
     let workspace = checked_workspace(s.workspace.current(), &config);
     Ok(Status {
         app_name: s.app_name,
@@ -342,6 +458,7 @@ fn status(app: AppHandle, s: State<AppState>) -> Result<Status, String> {
         tray_ready: s.tray_ready,
         dev_mode: cfg!(debug_assertions),
         saved_password_ids,
+        saved_ssh_password_ids,
         workspace,
         window_visible: app
             .get_webview_window("main")
@@ -350,17 +467,38 @@ fn status(app: AppHandle, s: State<AppState>) -> Result<Status, String> {
     })
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+enum CredentialKind {
+    #[default]
+    Rdp,
+    Ssh,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 enum CredentialChange {
     Set {
         id: String,
+        #[serde(default)]
+        kind: CredentialKind,
         #[serde(deserialize_with = "deserialize_secret")]
         password: Zeroizing<String>,
     },
     Remove {
         id: String,
+        #[serde(default)]
+        kind: CredentialKind,
     },
+}
+
+impl CredentialChange {
+    fn edit(&self) -> (CredentialKind, &str, Option<&str>) {
+        match self {
+            Self::Set { id, kind, password } => (*kind, id, Some(password.as_str())),
+            Self::Remove { id, kind } => (*kind, id, None),
+        }
+    }
 }
 
 fn deserialize_secret<'de, D: serde::Deserializer<'de>>(
@@ -370,28 +508,35 @@ fn deserialize_secret<'de, D: serde::Deserializer<'de>>(
 }
 
 fn check_credential_changes(changes: &[CredentialChange], config: &Config) -> Result<(), String> {
-    if changes.len() > 100 {
+    if changes.len() > 200 {
         return Err("凭据数量超出允许范围。".into());
     }
     let mut ids = std::collections::HashSet::new();
     for change in changes {
-        let id = match change {
-            CredentialChange::Set { id, password } => {
-                #[cfg(windows)]
-                if !credentials::valid_password(password) {
-                    return Err("密码无效或过长。".into());
-                }
-                #[cfg(not(windows))]
-                let _ = password;
-                id
-            }
-            CredentialChange::Remove { id } => id,
-        };
-        if !ids.insert(id.as_str()) {
+        let (kind, id, secret) = change.edit();
+        if !ids.insert((kind, id)) {
             return Err("凭据连接 ID 重复。".into());
         }
-        if !config.profiles.iter().any(|profile| profile.id == *id) {
-            return Err("找不到要保存凭据的连接。".into());
+        let profile = config
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .ok_or("找不到要保存凭据的连接。")?;
+        if let Some(secret) = secret {
+            #[cfg(windows)]
+            if !credentials::valid_secret(kind, secret) {
+                return Err("密码无效或过长。".into());
+            }
+            #[cfg(not(windows))]
+            let _ = secret;
+            if kind == CredentialKind::Ssh
+                && config
+                    .ssh_settings(id)
+                    .effective_username(profile)
+                    .is_empty()
+            {
+                return Err("保存 SSH 密码需要用户名。".into());
+            }
         }
     }
     Ok(())
@@ -401,44 +546,55 @@ fn check_credential_changes(changes: &[CredentialChange], config: &Config) -> Re
 fn store_config_with_credentials(
     path: &Path,
     config: &Config,
-    invalidated: &[&Profile],
+    previous: &Config,
+    invalidated_rdp: &[&Profile],
     changes: Vec<CredentialChange>,
 ) -> Result<(), String> {
     let mut edits = Vec::with_capacity(changes.len());
     for change in &changes {
-        let (id, secret) = match change {
-            CredentialChange::Set { id, password } => (id, Some(password.as_str())),
-            CredentialChange::Remove { id } => (id, None),
-        };
+        let (kind, id, secret) = change.edit();
         let profile = config
             .profiles
             .iter()
-            .find(|profile| profile.id == *id)
+            .find(|profile| profile.id == id)
             .ok_or("找不到要保存凭据的连接。")?;
-        edits.push((profile, secret));
+        edits.push((kind, profile, secret));
     }
 
-    let operations = invalidated
+    let invalidated_ssh = previous.profiles.iter().filter(|old| {
+        let old_endpoint = previous.ssh_settings(&old.id).endpoint(old);
+        !config.profiles.iter().any(|new| {
+            new.id == old.id && config.ssh_settings(&new.id).endpoint(new) == old_endpoint
+        })
+    });
+    let operations = invalidated_rdp
         .iter()
-        .filter(|profile| !edits.iter().any(|(edited, _)| edited.id == profile.id))
-        .map(|profile| (*profile, None))
+        .map(|profile| (CredentialKind::Rdp, *profile))
+        .chain(invalidated_ssh.map(|profile| (CredentialKind::Ssh, profile)))
+        .filter(|(kind, profile)| {
+            !edits
+                .iter()
+                .any(|(edited_kind, edited, _)| edited_kind == kind && edited.id == profile.id)
+        })
+        .map(|(kind, profile)| (kind, profile, None))
         .chain(edits.iter().copied());
     let snapshots = operations
-        .map(|(profile, secret)| {
+        .map(|(kind, profile, secret)| {
             Ok((
+                kind,
                 profile,
                 secret,
-                credentials::Credential::snapshot(&profile.id)?,
+                credentials::Credential::snapshot(kind, &profile.id)?,
             ))
         })
         .collect::<Result<Vec<_>, String>>()?;
     let mut applied = 0;
     let result = (|| {
-        for (profile, secret, snapshot) in &snapshots {
+        for (kind, profile, secret, snapshot) in &snapshots {
             if let Some(secret) = secret {
-                credentials::write(profile, secret)?;
+                credentials::write(*kind, profile, config.ssh_settings(&profile.id), secret)?;
             } else if snapshot.is_some() {
-                credentials::remove(&profile.id)?;
+                credentials::remove(*kind, &profile.id)?;
             }
             applied += 1;
         }
@@ -446,10 +602,10 @@ fn store_config_with_credentials(
     })();
     if result.is_err() {
         let mut rollback_failed = false;
-        for (profile, secret, snapshot) in snapshots.iter().take(applied).rev() {
+        for (kind, profile, secret, snapshot) in snapshots.iter().take(applied).rev() {
             let restored = match snapshot {
                 Some(snapshot) => snapshot.restore(),
-                None if secret.is_some() => credentials::remove(&profile.id),
+                None if secret.is_some() => credentials::remove(*kind, &profile.id),
                 None => Ok(()),
             };
             rollback_failed |= restored.is_err();
@@ -505,7 +661,7 @@ fn commit_config(
     let shortcuts = app.global_shortcut();
     #[cfg(not(windows))]
     if !credentials.is_empty() {
-        return Err("保存 RDP 凭据仅支持 Windows。".into());
+        return Err("保存连接凭据仅支持 Windows。".into());
     }
     if let Some(new_shortcut) = register {
         shortcuts
@@ -536,7 +692,7 @@ fn commit_config(
             workspace_written = true;
         }
         #[cfg(windows)]
-        return store_config_with_credentials(&s.path, &config, &invalidated, credentials);
+        return store_config_with_credentials(&s.path, &config, current, &invalidated, credentials);
         #[cfg(not(windows))]
         store(&s.path, &config)
     })();
@@ -794,6 +950,62 @@ fn embedded_parent(window: &WebviewWindow) -> Result<isize, String> {
         .map_err(|error| error.to_string())
 }
 
+#[tauri::command]
+fn open_mstsc(profile: Profile, state: State<AppState>) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let mut profile = Profile {
+            engine: Engine::Windows,
+            ..profile
+        }
+        .checked()?;
+        state
+            .config
+            .lock()
+            .map_err(|_| "配置暂不可用。")?
+            .apply_desktop_defaults(&mut profile);
+        mstsc::open(&profile.mstsc_file()?)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (profile, state);
+        Err("使用 mstsc 打开仅支持 Windows。".into())
+    }
+}
+
+#[tauri::command]
+async fn open_ssh(id: String, state: State<'_, AppState>) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if !valid_id(&id) {
+            return Err("SSH 连接 ID 无效。".into());
+        }
+        let (profile, settings, secret) = {
+            let config = state.config.lock().map_err(|_| "配置暂不可用。")?;
+            let profile = config
+                .profiles
+                .iter()
+                .find(|profile| profile.id == id)
+                .ok_or("找不到已保存的 SSH 连接。")?;
+            let settings = config.ssh_settings(&id);
+            let secret = if settings.has_key_auth() {
+                None
+            } else {
+                credentials::read_ssh(profile, settings)?
+            };
+            (profile.clone(), settings.clone(), secret)
+        };
+        tauri::async_runtime::spawn_blocking(move || ssh::open(&profile, &settings, secret))
+            .await
+            .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, state);
+        Err("使用 SSH 打开仅支持 Windows。".into())
+    }
+}
+
 // These synchronous commands run on the window thread that owns the ActiveX control.
 #[tauri::command]
 fn connect_embedded(
@@ -815,18 +1027,21 @@ fn connect_embedded(
     #[cfg(windows)]
     {
         let automatic = saved_only.unwrap_or(false);
-        if automatic {
-            if password.is_some() || !window_visible(&window) {
-                return Err("请打开面板后恢复已保存的连接。".into());
-            }
+        if automatic && (password.is_some() || !window_visible(&window)) {
+            return Err("请打开面板后恢复已保存的连接。".into());
+        }
+        let mut profile = profile;
+        {
             let config = state.config.lock().map_err(|_| "配置暂不可用。")?;
-            if !config
-                .profiles
-                .iter()
-                .any(|saved| saved.id == profile.id && same_target(saved, &profile))
+            if automatic
+                && !config
+                    .profiles
+                    .iter()
+                    .any(|saved| saved.id == profile.id && same_target(saved, &profile))
             {
                 return Err("连接设置已变更，请手动重新连接。".into());
             }
+            config.apply_desktop_defaults(&mut profile);
         }
         let secret = match password {
             Some(secret) if credentials::valid_password(&secret) => Some(secret),
@@ -957,6 +1172,10 @@ fn requested_silence(args: impl IntoIterator<Item = String>, silent_autostart: b
 }
 
 fn main() {
+    #[cfg(windows)]
+    if ssh::run_askpass() {
+        return;
+    }
     let quick = quick_connect_shortcut();
     let quick_id = quick.id();
     tauri::Builder::default()
@@ -1008,6 +1227,8 @@ fn main() {
             sync::rdp_sync_status,
             sync::rdp_sync_now,
             window_action,
+            open_mstsc,
+            open_ssh,
             connect_embedded,
             present_embedded,
             disconnect_embedded,
@@ -1022,6 +1243,8 @@ fn main() {
             display::present_detached,
             #[cfg(windows)]
             display::rdp_reconnect,
+            #[cfg(windows)]
+            display::rdp_save_resolution,
             #[cfg(windows)]
             display::rdp_desktop_size,
             #[cfg(windows)]
@@ -1186,8 +1409,16 @@ mod tests {
         .unwrap();
         config = config.checked().unwrap();
         assert!(config.groups.is_empty());
+        assert!(config.ssh_profiles.is_empty());
         assert_eq!(config.profiles[0].engine, Engine::Activex);
         assert!(config.profiles[0].group_id.is_none());
+        assert_eq!((config.default_width, config.default_height), (1366, 768));
+        let advanced = &config.profiles[0].advanced;
+        assert!(advanced.redirect_clipboard);
+        assert!(advanced.redirect_drives);
+        assert!(!advanced.redirect_printers);
+        assert!(!advanced.redirect_smart_cards);
+        assert_eq!((advanced.scale_percent, advanced.color_depth), (100, 32));
         assert!(config.minimize_to_tray);
         assert!(config.silent_start);
         assert_eq!(config.open_shortcut, DEFAULT_OPEN_SHORTCUT);
@@ -1198,6 +1429,138 @@ mod tests {
             name: "工作".into(),
         });
         assert!(config.checked().is_ok());
+    }
+
+    #[test]
+    fn persists_custom_defaults_and_resolves_only_missing_profile_dimensions() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "default_width": 1600, "default_height": 900,
+            "profiles": [{
+                "id": "office", "name": "办公室", "host": "office.example", "port": 3389,
+                "user": "", "domain": "", "width": null, "height": null,
+                "fullscreen": false, "multimon": false, "engine": "activex",
+                "advanced": {"redirect_clipboard": false, "scale_percent": 150, "color_depth": 16}
+            }]
+        }))
+        .unwrap();
+        let serialized = serde_json::to_value(config.checked().unwrap()).unwrap();
+        assert_eq!(serialized["default_width"], 1600);
+        assert_eq!(serialized["default_height"], 900);
+        assert!(serialized["profiles"][0]["width"].is_null());
+        let config: Config = serde_json::from_value(serialized).unwrap();
+        let mut profile = config.profiles[0].clone();
+        assert!(!profile.advanced.redirect_clipboard);
+        assert_eq!(profile.advanced.scale_percent, 150);
+        assert_eq!(profile.advanced.color_depth, 16);
+        config.apply_desktop_defaults(&mut profile);
+        assert_eq!((profile.width, profile.height), (Some(1600), Some(900)));
+        profile.width = Some(100);
+        profile.height = Some(8192);
+        profile = profile.checked().unwrap();
+        config.apply_desktop_defaults(&mut profile);
+        assert_eq!((profile.width, profile.height), (Some(100), Some(8192)));
+    }
+
+    #[test]
+    fn validates_default_desktop_dimensions() {
+        for (width, height, valid) in [(200, 8192, true), (199, 768, false), (1366, 8193, false)] {
+            let config = Config {
+                default_width: width,
+                default_height: height,
+                ..Config::default()
+            };
+            assert_eq!(config.checked().is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn validates_and_prunes_device_local_ssh_settings() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "profiles": [{
+                "id": "office", "name": "办公室", "host": "office.example", "port": 3389,
+                "user": "alice", "domain": "work", "width": null, "height": null,
+                "fullscreen": false, "multimon": false, "engine": "activex", "advanced": {}
+            }],
+            "ssh_profiles": {
+                "office": {"identity_file": "C:\\SSH\\密钥", "certificate_file": "   "},
+                "deleted": {"port": 0}
+            }
+        }))
+        .unwrap();
+        let mut config = config.checked().unwrap();
+        let profile = &config.profiles[0];
+        let settings = config.ssh_settings(&profile.id);
+        assert_eq!(settings.port, 22);
+        assert_eq!(settings.effective_username(profile), "alice");
+        assert_eq!(settings.identity_file, "C:\\SSH\\密钥");
+        assert!(settings.certificate_file.is_empty());
+        assert!(!config.ssh_profiles.contains_key("deleted"));
+
+        for settings in [
+            SshSettings {
+                port: 0,
+                ..SshSettings::default()
+            },
+            SshSettings {
+                username: "alice\n".into(),
+                ..SshSettings::default()
+            },
+            SshSettings {
+                username: "用".repeat(129),
+                ..SshSettings::default()
+            },
+            SshSettings {
+                identity_file: "密".repeat(1025),
+                ..SshSettings::default()
+            },
+            SshSettings {
+                certificate_file: "\0".into(),
+                ..SshSettings::default()
+            },
+        ] {
+            config.ssh_profiles.insert("office".into(), settings);
+            assert!(config.clone().checked().is_err());
+        }
+        config.profiles.clear();
+        assert!(config.checked().unwrap().ssh_profiles.is_empty());
+    }
+
+    #[test]
+    fn accepts_legacy_and_ssh_credential_changes_for_the_same_profile() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "profiles": [{
+                "id": "office", "name": "Office", "host": "office.example", "port": 3389,
+                "user": "alice", "domain": "", "width": null, "height": null,
+                "fullscreen": false, "multimon": false, "engine": "activex", "advanced": {}
+            }]
+        }))
+        .unwrap();
+        let mut config = config.checked().unwrap();
+        let mut changes: Vec<CredentialChange> = serde_json::from_value(serde_json::json!([
+            {"action": "remove", "id": "office"},
+            {"action": "set", "kind": "ssh", "id": "office", "password": "fixture"}
+        ]))
+        .unwrap();
+        assert!(check_credential_changes(&changes, &config).is_ok());
+
+        config.profiles[0].user.clear();
+        assert!(check_credential_changes(&changes, &config).is_err());
+        config.ssh_profiles.insert(
+            "office".into(),
+            SshSettings {
+                username: "alice".into(),
+                ..SshSettings::default()
+            },
+        );
+        assert!(check_credential_changes(&changes, &config).is_ok());
+
+        changes.push(
+            serde_json::from_value(serde_json::json!({
+                "action": "remove", "kind": "ssh", "id": "office"
+            }))
+            .unwrap(),
+        );
+        assert!(check_credential_changes(&changes, &config).is_err());
     }
 
     #[test]

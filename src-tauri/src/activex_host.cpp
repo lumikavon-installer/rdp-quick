@@ -9,9 +9,16 @@ namespace {
 constexpr wchar_t client_class[] = L"{A0C63C30-F08D-4AB4-907C-34905D770C7D}";
 constexpr IID client_interface = {0x7ed92c39, 0xeb38, 0x4927, {0xa7, 0x0a, 0x70, 0x8a, 0xc5, 0xa5, 0x93, 0x21}};
 constexpr IID nonscriptable_interface = {0xb3378d90, 0x0728, 0x45c7, {0x8e, 0xd7, 0xb6, 0x15, 0x9f, 0xb9, 0x22, 0x19}};
+constexpr IID extended_settings_interface = {0x302d8188, 0x0052, 0x4807, {0x80, 0x6a, 0x36, 0x2b, 0x62, 0x8f, 0x9a, 0xc5}};
 constexpr IID password_interface = {0xc1e6743a, 0x41c1, 0x4a74, {0x83, 0x2a, 0x0d, 0xd0, 0x6c, 0x1c, 0x7a, 0x0e}};
 constexpr wchar_t reconnect_property[] = L"RdpQuickPendingReconnect";
 constexpr UINT_PTR reconnect_timer = 0x524450;
+
+// mstscax exposes IMsRdpExtendedSettings through IUnknown in this method order.
+struct IMsRdpExtendedSettings : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE put_Property(BSTR name, VARIANT* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Property(BSTR name, VARIANT* value) = 0;
+};
 
 struct Host {
     HWND window;
@@ -160,6 +167,13 @@ HRESULT put_number(IDispatch* object, const wchar_t* name, long value) {
     return invoke(object, name, DISPATCH_PROPERTYPUT, &argument, nullptr);
 }
 
+HRESULT put_flag(IDispatch* object, const wchar_t* name, bool enabled) {
+    VARIANT argument = {};
+    argument.vt = VT_BOOL;
+    argument.boolVal = enabled ? VARIANT_TRUE : VARIANT_FALSE;
+    return invoke(object, name, DISPATCH_PROPERTYPUT, &argument, nullptr);
+}
+
 HRESULT put_string(IDispatch* object, const wchar_t* name, const wchar_t* value) {
     VARIANT argument;
     VariantInit(&argument);
@@ -228,6 +242,30 @@ HRESULT set_password(IDispatch* client, const wchar_t* password) {
     return code;
 }
 
+HRESULT set_desktop_scale(IDispatch* client, unsigned short scale_percent) {
+    IMsRdpExtendedSettings* settings = nullptr;
+    HRESULT code = client->QueryInterface(extended_settings_interface, reinterpret_cast<void**>(&settings));
+    if (FAILED(code)) return code;
+    BSTR name = SysAllocString(L"DesktopScaleFactor");
+    if (!name) {
+        settings->Release();
+        return E_OUTOFMEMORY;
+    }
+    VARIANT scale = {};
+    scale.vt = VT_UI4;
+    scale.ulVal = scale_percent;
+    code = settings->put_Property(name, &scale);
+    if (SUCCEEDED(code)) {
+        VARIANT actual = {};
+        code = settings->get_Property(name, &actual);
+        if (SUCCEEDED(code) && (actual.vt != VT_UI4 || actual.ulVal != scale_percent)) code = E_FAIL;
+        VariantClear(&actual);
+    }
+    SysFreeString(name);
+    settings->Release();
+    return code;
+}
+
 HRESULT connect_with_size(IDispatch* client, unsigned int width, unsigned int height, const char** stage) {
     *stage = "set desktop width";
     HRESULT code = put_number(client, L"DesktopWidth", static_cast<long>(width));
@@ -289,7 +327,9 @@ void destroy(Host* host) {
 
 extern "C" long rdp_host_create(intptr_t parent, int x, int y, int width, int height,
     const wchar_t* server, unsigned short port, const wchar_t* user, const wchar_t* domain, const wchar_t* password,
-    int desktop_width, int desktop_height, void** result, const char** stage) {
+    int desktop_width, int desktop_height, unsigned char color_depth, unsigned short scale_percent,
+    bool redirect_clipboard, bool redirect_drives, bool redirect_printers, bool redirect_smart_cards,
+    void** result, const char** stage) {
     *result = nullptr;
     *stage = "initialize OLE on UI thread";
     Host* host = new (std::nothrow) Host{};
@@ -328,6 +368,8 @@ extern "C" long rdp_host_create(intptr_t parent, int x, int y, int width, int he
     if (*domain) SETTING("set domain", put_string(host->client, L"Domain", domain));
     SETTING("set desktop width", put_number(host->client, L"DesktopWidth", desktop_width));
     SETTING("set desktop height", put_number(host->client, L"DesktopHeight", desktop_height));
+    SETTING("set color depth", put_number(host->client, L"ColorDepth", color_depth));
+    SETTING("set desktop scale factor", set_desktop_scale(host->client, scale_percent));
     SETTING("configure native authentication", configure_nonscriptable(host->client, password != nullptr));
     if (password) SETTING("supply credentials", set_password(host->client, password));
     IDispatch* advanced = nullptr;
@@ -336,17 +378,31 @@ extern "C" long rdp_host_create(intptr_t parent, int x, int y, int width, int he
     const Property properties[] = {
         { L"RDPPort", port, "set port" },
         { L"AuthenticationLevel", 0, "accept any server certificate" },
-        { L"SmartSizing", -1, "enable smart sizing" },
-        { L"RedirectClipboard", 0, "disable clipboard redirection" }, { L"RedirectDrives", 0, "disable drive redirection" },
-        { L"RedirectPrinters", 0, "disable printer redirection" }, { L"RedirectPorts", 0, "disable port redirection" },
-        { L"RedirectSmartCards", 0, "disable smart card redirection" }, { L"RedirectDevices", 0, "disable device redirection" },
-        { L"RedirectPOSDevices", 0, "disable POS redirection" }, { L"AudioRedirectionMode", 2, "disable audio redirection" },
-        { L"AudioCaptureRedirectionMode", 0, "disable microphone redirection" },
+        { L"AudioRedirectionMode", 2, "disable audio redirection" },
     };
     for (const auto& property : properties) {
         *stage = property.stage;
         code = put_number(advanced, property.name, property.value);
         if (FAILED(code)) break;
+    }
+    if (SUCCEEDED(code)) {
+        struct Flag { const wchar_t* name; bool enabled; const char* stage; };
+        const Flag flags[] = {
+            { L"SmartSizing", true, "enable smart sizing" },
+            { L"RedirectClipboard", redirect_clipboard, "set clipboard redirection" },
+            { L"RedirectDrives", redirect_drives, "set drive redirection" },
+            { L"RedirectPrinters", redirect_printers, "set printer redirection" },
+            { L"RedirectSmartCards", redirect_smart_cards, "set smart card redirection" },
+            { L"RedirectPorts", false, "disable port redirection" },
+            { L"RedirectDevices", false, "disable device redirection" },
+            { L"RedirectPOSDevices", false, "disable POS redirection" },
+            { L"AudioCaptureRedirectionMode", false, "disable microphone redirection" },
+        };
+        for (const auto& flag : flags) {
+            *stage = flag.stage;
+            code = put_flag(advanced, flag.name, flag.enabled);
+            if (FAILED(code)) break;
+        }
     }
     advanced->Release();
     if (FAILED(code)) { destroy(host); return code; }

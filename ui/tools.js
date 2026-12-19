@@ -6,6 +6,7 @@
   const advancedKeys = [
     "terminal", "show_after_login", "true_color", "lan_profile",
     "throughput_optimized", "avc444", "av1", "font_antialias", "audio_capture",
+    ...Object.keys(advancedDefaults),
   ];
   const profileKeys = [
     "id", "group_id", "name", "host", "port", "user", "domain", "width",
@@ -17,6 +18,12 @@
   const idValid = (value) => typeof value === "string" && /^[a-z\d-]{1,52}$/i.test(value);
   const objectWithKeys = (value, keys) => value && typeof value === "object" &&
     !Array.isArray(value) && Object.keys(value).every((key) => keys.includes(key));
+
+  function validAdvancedValue(key, value) {
+    if (key === "scale_percent") return Number.isInteger(value) && value >= 100 && value <= 500;
+    if (key === "color_depth") return [15, 16, 24, 32].includes(value);
+    return typeof value === "boolean";
+  }
 
   function hostValue(value) {
     if (typeof value !== "string" || value !== value.trim() || value.length > 253) throw 0;
@@ -66,11 +73,16 @@
   function portableProfile(profile) {
     const result = Object.fromEntries(profileKeys.filter((key) => key !== "advanced")
       .map((key) => [key, profile[key]]));
-    result.advanced = Object.fromEntries(advancedKeys
-      .map((key) => [key, profile.advanced?.[key] === true]));
+    result.width ??= null;
+    result.height ??= null;
+    result.advanced = Object.fromEntries(advancedKeys.map((key) => {
+      const value = profile.advanced?.[key];
+      return [key, validAdvancedValue(key, value) ? value : (advancedDefaults[key] ?? false)];
+    }));
     return result;
   }
   function checkedProfile(value, groupIds) {
+    const advanced = value?.advanced === undefined ? {} : value.advanced;
     if (!objectWithKeys(value, profileKeys) || !idValid(value.id) ||
         !(value.group_id === null || (idValid(value.group_id) && groupIds.has(value.group_id))) ||
         !textValid(value.name, 80, true) || !textValid(value.user, 128) ||
@@ -81,8 +93,8 @@
           ([value.width, value.height].every((size) => Number.isInteger(size) && size >= 1 && size <= 8192))) ||
         typeof value.fullscreen !== "boolean" || typeof value.multimon !== "boolean" ||
         !["windows", "rdpc", "activex"].includes(value.engine) ||
-        !objectWithKeys(value.advanced, advancedKeys) ||
-        !Object.values(value.advanced).every((entry) => typeof entry === "boolean")) throw 0;
+        !objectWithKeys(advanced, advancedKeys) ||
+        !Object.entries(advanced).every(([key, entry]) => validAdvancedValue(key, entry))) throw 0;
     return { ...portableProfile(value), host: hostValue(value.host), name: value.name.trim(),
       user: value.user.trim(), domain: value.domain.trim() };
   }
@@ -181,7 +193,7 @@
       const id = crypto.randomUUID();
       additions.push({ id, group_id: groupId, name: entry.host.slice(0, 80), host: entry.host,
         port: entry.port, user: entry.user, domain: "", width: null, height: null,
-        fullscreen: false, multimon: false, engine: "activex", advanced: {} });
+        fullscreen: false, multimon: false, engine: "activex", advanced: { ...newProfileAdvancedDefaults } });
       credentials.push({ action: "set", id, password: entry.password });
     }
     if (!additions.length) { bulkError.textContent = "所有连接均已存在。"; return; }
@@ -193,6 +205,7 @@
     try {
       if (await save({ ...config, profiles: [...config.profiles, ...additions],
         default_id: config.default_id ?? additions[0].id }, undefined, undefined, credentials)) {
+        bulkUrls.value = "";
         bulkDialog.close();
         announce(`已添加 ${additions.length} 个连接，跳过 ${entries.length - additions.length} 个重复项。`);
       }
@@ -288,7 +301,7 @@
       button.setAttribute("role", "option");
       button.setAttribute("aria-selected", String(index === selected));
       const group = config.groups.find((item) => item.id === profile.group_id)?.name ?? "未分组";
-      button.append(make("strong", profile.name), make("span", `${profile.host}:${profile.port} · ${profile.user || "无用户名"} · ${group}`));
+      button.append(make("strong", profile.name), make("span", `${profileEndpoint(profile)} · ${profile.user || "无用户名"} · ${group}`));
       button.onclick = () => { selected = index; openSelection(); };
       searchResults.append(button);
     });
