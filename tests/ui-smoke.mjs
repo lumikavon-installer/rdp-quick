@@ -26,11 +26,16 @@ try{
    page.on("console",message=>{if(message.type()==="error")errors.push(message.text());});
    const origin="http://127.0.0.1:"+server.address().port;
    await context.route("**/*",route=>new URL(route.request().url()).origin===origin?route.continue():route.abort());
-    await page.addInitScript(devMode=>{
-      if(location.pathname==="/detached.html"){
+     await page.addInitScript(devMode=>{
+       const physicalBounds=selector=>{
+        const rect=document.querySelector(selector).getBoundingClientRect(),scale=window.devicePixelRatio;
+        const x=Math.round(Math.max(0,rect.left)*scale),y=Math.round(Math.max(0,rect.top)*scale);
+        return {x,y,width:Math.round(Math.min(innerWidth,rect.right)*scale)-x,height:Math.round(Math.min(innerHeight,rect.bottom)*scale)-y};
+       };
+       if(location.pathname==="/detached.html"){
        const calls=[],events=new Map(),status={name:"独立连接",ready:false,fullscreen:false,state:"connecting"};
        let desktopSize={width:800,height:600};
-       Object.defineProperty(window,"fixture",{value:{calls,fire:(name,payload)=>events.get(name)?.({payload}),setStatus:next=>Object.assign(status,next),config:()=>JSON.parse(localStorage.getItem("fixture-config"))}});
+        Object.defineProperty(window,"fixture",{value:{calls,physicalBounds,fire:(name,payload)=>events.get(name)?.({payload}),setStatus:next=>Object.assign(status,next),config:()=>JSON.parse(localStorage.getItem("fixture-config"))}});
       window.__TAURI__={core:{invoke:async(command,args)=>{
        calls.push([command,structuredClone(args)]);
        switch(command){
@@ -65,7 +70,7 @@ try{
        Object.assign(config.profiles.find(profile=>profile.id===id),changes);
        write("config",config);
       };
-      Object.defineProperty(window,"fixture",{value:{calls,fire:(name,payload)=>events.get(name)?.({payload}),updateProfile,setEmbeddedStatus:(status)=>{embeddedStatus=status;},config:()=>structuredClone(config),workspace:()=>structuredClone(workspace),credentials:()=>Object.keys(credentials),sshCredentials:()=>Object.keys(sshCredentials),prepareRestore:(next)=>{workspace=next;visible=false;write("workspace",workspace);write("visible",false);}}});
+       Object.defineProperty(window,"fixture",{value:{calls,physicalBounds,fire:(name,payload)=>events.get(name)?.({payload}),updateProfile,setEmbeddedStatus:(status)=>{embeddedStatus=status;},config:()=>structuredClone(config),workspace:()=>structuredClone(workspace),credentials:()=>Object.keys(credentials),sshCredentials:()=>Object.keys(sshCredentials),prepareRestore:(next)=>{workspace=next;visible=false;write("workspace",workspace);write("visible",false);}}});
     window.__TAURI__={core:{invoke:async(command,args)=>{
      calls.push([command,structuredClone(args)]);
      switch(command){
@@ -97,11 +102,14 @@ try{
    },devMode);
    const waitForCall=async(command,count=1)=>page.waitForFunction(({command,count})=>window.fixture.calls.filter(call=>call[0]===command).length>=count,{command,count});
      const calls=async(command)=>page.evaluate(command=>window.fixture.calls.filter(call=>call[0]===command).map(call=>call[1]),command);
-      const physicalBounds=selector=>page.locator(selector).evaluate(element=>{
-      const rect=element.getBoundingClientRect(),scale=window.devicePixelRatio;
-      const x=Math.round(Math.max(0,rect.left)*scale),y=Math.round(Math.max(0,rect.top)*scale);
-      return {x,y,width:Math.round(Math.min(innerWidth,rect.right)*scale)-x,height:Math.round(Math.min(innerHeight,rect.bottom)*scale)-y};
-      });
+      const physicalBounds=selector=>page.evaluate(selector=>window.fixture.physicalBounds(selector),selector);
+      const waitForFullscreenOverlay=command=>page.waitForFunction(command=>{
+       const overlay=window.fixture.calls.filter(([name])=>name===command).at(-1)?.[1].overlay;
+       const expected=window.fixture.physicalBounds("#fullscreen-controls");
+       return !document.getElementById("fullscreen-menu").hidden && overlay &&
+        overlay.x===expected.x && overlay.y===expected.y &&
+        overlay.width===expected.width && overlay.height===expected.height;
+      },command);
       const chooseResolution=async(trigger,value)=>{
        await page.locator(trigger).click();
        await page.locator("#rdp-resolution-dialog").waitFor({state:"visible"});
@@ -479,8 +487,7 @@ try{
      assert.ok(Math.abs(fullscreenBounds.width/fullscreenBounds.height-viewport.width/viewport.height)<0.002,"fullscreen reconnect keeps the viewport ratio");
      await page.locator("#fullscreen-menu-toggle").click();
      assert.equal(await page.locator("#fullscreen-menu").isVisible(),true);
-      await page.waitForFunction(()=>window.fixture.calls.filter(([command])=>command==="present_embedded").at(-1)?.[1].overlay?.height>60);
-      assert.deepEqual((await calls("present_embedded")).at(-1).overlay,await physicalBounds("#fullscreen-controls"));
+      await waitForFullscreenOverlay("present_embedded");
       if(viewport.width===1040&&devMode){
        await checkResolutionChange({trigger:"#fullscreen-resolution-picker",value:"1920x1080",desktopSize:{width:1920,height:1080},surface:"#embedded-surface",label:"#fullscreen-resolution",id:"profile-1"});
        assert.equal(await page.locator("body.session-fullscreen").count(),1);
@@ -923,8 +930,7 @@ try{
        assert.equal((await calls("rdp_save_resolution")).length,0,"detached automatic fullscreen fit must not persist resolution");
       await page.locator("#fullscreen-menu-toggle").click();
       assert.equal(await page.locator("#fullscreen-menu").isVisible(),true);
-      await page.waitForFunction(()=>window.fixture.calls.filter(([command])=>command==="present_detached").at(-1)?.[1].overlay?.height>60);
-      assert.deepEqual((await calls("present_detached")).at(-1).overlay,await physicalBounds("#fullscreen-controls"));
+       await waitForFullscreenOverlay("present_detached");
       await page.keyboard.press("Escape");
       assert.equal(await page.locator("#fullscreen-menu").isVisible(),false);
       assert.equal(await page.locator("#fullscreen-menu-toggle").isVisible(),true);
