@@ -161,7 +161,7 @@ pub fn return_session(app: &AppHandle, label: &str, id: &str) -> Result<(), Stri
     if activex::presentation_parent(parent, id).ok() == Some(destination) {
         activex::relocate(parent, id, parent)?;
         emit_location(app, id, false);
-        show(app);
+        let _ = show(app);
     }
     Ok(())
 }

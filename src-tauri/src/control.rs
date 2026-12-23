@@ -41,7 +41,7 @@ fn on_window(
 }
 
 fn request_embedded(app: &AppHandle, id: &str) -> Result<(), String> {
-    show(app);
+    show(app).map_err(|_| "CONTROL_WINDOW_UNAVAILABLE")?;
     app.emit_to("main", "rdp-request-embedded", id)
         .map_err(|_| "CONTROL_WINDOW_UNAVAILABLE".into())
 }
@@ -49,7 +49,7 @@ fn request_embedded(app: &AppHandle, id: &str) -> Result<(), String> {
 fn execute(app: &AppHandle, command: Command) -> Result<Value, String> {
     match command {
         Command::Show => on_window(app, |app| {
-            show(app);
+            show(app).map_err(|_| "CONTROL_WINDOW_UNAVAILABLE")?;
             Ok(json!({"visible": true}))
         }),
         Command::Hide => on_window(app, |app| {

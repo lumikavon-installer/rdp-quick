@@ -1,5 +1,5 @@
 use rdp_quick_core::Profile;
-use std::{cell::RefCell, collections::HashMap, ffi::c_void, os::windows::ffi::OsStrExt};
+use std::{cell::RefCell, collections::HashMap, ffi::c_void, os::windows::ffi::OsStrExt, rc::Rc};
 use zeroize::Zeroizing;
 
 #[derive(serde::Deserialize, Clone, Copy)]
@@ -17,8 +17,14 @@ pub struct DesktopSize {
     pub height: u32,
 }
 
+enum ReconnectCredential {
+    Saved(Profile),
+    OneTime(Zeroizing<Vec<u16>>),
+}
+
 struct Session {
     host: *mut c_void,
+    reconnect_credential: Rc<ReconnectCredential>,
     display_parent: isize,
     bounds: Option<Bounds>,
     overlay: Option<Bounds>,
@@ -58,6 +64,7 @@ unsafe extern "C" {
         host: *mut c_void,
         width: u32,
         height: u32,
+        credential: *const u16,
         status: *mut i32,
         stage: *mut *const u8,
     ) -> i32;
@@ -108,6 +115,13 @@ fn wide(text: &str) -> Vec<u16> {
         .collect()
 }
 
+fn wide_credential(value: &str) -> Zeroizing<Vec<u16>> {
+    let mut secret = Zeroizing::new(Vec::with_capacity(value.encode_utf16().count() + 1));
+    secret.extend(value.encode_utf16());
+    secret.push(0);
+    secret
+}
+
 fn dimensions(bounds: Bounds) -> Result<(i32, i32), String> {
     let width = i32::try_from(bounds.width).map_err(|_| "Invalid RDP view width".to_string())?;
     let height = i32::try_from(bounds.height).map_err(|_| "Invalid RDP view height".to_string())?;
@@ -126,18 +140,14 @@ pub fn connect(
     profile: &Profile,
     bounds: Bounds,
     password: Option<&str>,
+    use_saved_credentials_on_reconnect: bool,
     show_immediately: bool,
 ) -> Result<(), String> {
     let profile = profile.clone().checked()?;
     if password.is_some_and(|value| !crate::credentials::valid_password(value)) {
         return Err("Invalid RDP password".into());
     }
-    let password = password.map(|value| {
-        let mut secret = Zeroizing::new(Vec::with_capacity(value.encode_utf16().count() + 1));
-        secret.extend(value.encode_utf16());
-        secret.push(0);
-        secret
-    });
+    let credential = password.map(wide_credential);
     let (width, height) = dimensions(bounds)?;
     if SESSIONS.with(|sessions| {
         sessions
@@ -160,7 +170,7 @@ pub fn connect(
             profile.port,
             wide(&profile.user).as_ptr(),
             wide(&profile.domain).as_ptr(),
-            password
+            credential
                 .as_ref()
                 .map_or(std::ptr::null(), |value| value.as_ptr()),
             i32::from(profile.width.unwrap_or(1366)),
@@ -175,7 +185,6 @@ pub fn connect(
             &mut stage,
         )
     };
-    drop(password);
     if code < 0 {
         let label = if stage.is_null() {
             "create"
@@ -193,6 +202,13 @@ pub fn connect(
             (parent, profile.id.clone()),
             Session {
                 host,
+                reconnect_credential: Rc::new(match credential {
+                    Some(secret) if !use_saved_credentials_on_reconnect => {
+                        ReconnectCredential::OneTime(secret)
+                    }
+                    // Bind future reads to the endpoint opened by this control.
+                    _ => ReconnectCredential::Saved(profile.clone()),
+                }),
                 display_parent: parent,
                 bounds: None,
                 overlay: None,
@@ -537,7 +553,7 @@ pub fn reconnect(
     desktop_size: DesktopSize,
 ) -> Result<DesktopSize, String> {
     dimensions(bounds)?;
-    let (host, overlay) = SESSIONS.with(|sessions| {
+    let (host, overlay, reconnect_credential) = SESSIONS.with(|sessions| {
         let sessions = sessions.borrow();
         let session = sessions
             .get(&(parent, id.to_owned()))
@@ -545,7 +561,11 @@ pub fn reconnect(
         if session.display_parent != display_parent {
             return Err("RDP session is not in the requested presentation window");
         }
-        Ok((session.host, session.overlay))
+        Ok((
+            session.host,
+            session.overlay,
+            Rc::clone(&session.reconnect_credential),
+        ))
     })?;
     let code = unsafe { rdp_host_reparent(host, display_parent, display_parent) };
     if code < 0 {
@@ -559,6 +579,15 @@ pub fn reconnect(
     if state != 0 && state != 1 {
         return Err("RDP session is connecting or transitioning; wait before reconnecting".into());
     }
+    let saved_credential;
+    let credential = match reconnect_credential.as_ref() {
+        ReconnectCredential::Saved(profile) => {
+            saved_credential =
+                crate::credentials::read(profile)?.map(|secret| wide_credential(&secret));
+            saved_credential.as_ref()
+        }
+        ReconnectCredential::OneTime(secret) => Some(secret),
+    };
     if display_parent == parent {
         present_with_overlay(parent, Some(id), Some(bounds), overlay)?;
     } else {
@@ -571,6 +600,7 @@ pub fn reconnect(
             host,
             desktop_size.width,
             desktop_size.height,
+            credential.map_or(std::ptr::null(), |secret| secret.as_ptr()),
             &mut status,
             &mut stage,
         )

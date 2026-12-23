@@ -1,6 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <oleauto.h>
+#include <cstdio>
+#include <memory>
+#include <utility>
 #include <new>
 #include <cstdint>
 #include <climits>
@@ -13,6 +16,7 @@ constexpr IID extended_settings_interface = {0x302d8188, 0x0052, 0x4807, {0x80, 
 constexpr IID password_interface = {0xc1e6743a, 0x41c1, 0x4a74, {0x83, 0x2a, 0x0d, 0xd0, 0x6c, 0x1c, 0x7a, 0x0e}};
 constexpr wchar_t reconnect_property[] = L"RdpQuickPendingReconnect";
 constexpr UINT_PTR reconnect_timer = 0x524450;
+constexpr int prompt_for_credentials_slot = 19;
 
 // mstscax exposes IMsRdpExtendedSettings through IUnknown in this method order.
 struct IMsRdpExtendedSettings : IUnknown {
@@ -20,12 +24,22 @@ struct IMsRdpExtendedSettings : IUnknown {
     virtual HRESULT STDMETHODCALLTYPE get_Property(BSTR name, VARIANT* value) = 0;
 };
 
+struct ClearCredential {
+    void operator()(BSTR secret) const {
+        SecureZeroMemory(secret, SysStringByteLen(secret));
+        SysFreeString(secret);
+    }
+};
+using CredentialBuffer = std::unique_ptr<wchar_t, ClearCredential>;
+
 struct Host {
     HWND window;
     IDispatch* client;
     bool ole_initialized;
+    bool app_supplied_credential;
     unsigned int reconnect_width;
     unsigned int reconnect_height;
+    CredentialBuffer reconnect_credential;
     ULONGLONG reconnect_deadline;
     bool reconnect_armed;
     bool overlay_region;
@@ -201,6 +215,12 @@ HRESULT get_object(IDispatch* object, const wchar_t* name, IDispatch** result) {
     return code;
 }
 
+HRESULT put_nonscriptable_flag(IUnknown* settings, int slot, bool enabled) {
+    auto methods = *reinterpret_cast<void***>(settings);
+    using SetFlag = HRESULT (STDMETHODCALLTYPE *)(IUnknown*, VARIANT_BOOL);
+    return reinterpret_cast<SetFlag>(methods[slot])(settings, enabled ? VARIANT_TRUE : VARIANT_FALSE);
+}
+
 HRESULT configure_nonscriptable(IDispatch* client, bool supplied_password) {
     IUnknown* settings = nullptr;
     HRESULT code = client->QueryInterface(nonscriptable_interface, reinterpret_cast<void**>(&settings));
@@ -208,36 +228,43 @@ HRESULT configure_nonscriptable(IDispatch* client, bool supplied_password) {
     // IMsRdpClientNonScriptable3 follows IUnknown, ten base methods, two
     // device methods, and two UI-parent methods. These slots are from the
     // installed mstscax type library; all five setters take VARIANT_BOOL.
-    auto methods = *reinterpret_cast<void***>(settings);
-    using SetFlag = HRESULT (STDMETHODCALLTYPE *)(IUnknown*, VARIANT_BOOL);
-    const int settings_slots[] = { 19, 21, 23, 25, 27 };
+    const int settings_slots[] = { prompt_for_credentials_slot, 21, 23, 25, 27 };
     for (const auto setting : settings_slots) {
-        VARIANT_BOOL value = setting < 25 && !(setting == 19 && supplied_password) ? VARIANT_TRUE : VARIANT_FALSE;
-        code = reinterpret_cast<SetFlag>(methods[setting])(settings, value);
+        code = put_nonscriptable_flag(settings, setting,
+            setting < 25 && !(setting == prompt_for_credentials_slot && supplied_password));
         if (FAILED(code)) break;
     }
     settings->Release();
     return code;
 }
 
-HRESULT set_password(IDispatch* client, const wchar_t* password) {
+HRESULT set_credential_prompt(IDispatch* client, bool prompt) {
+    IUnknown* settings = nullptr;
+    HRESULT code = client->QueryInterface(nonscriptable_interface, reinterpret_cast<void**>(&settings));
+    if (FAILED(code)) return code;
+    code = put_nonscriptable_flag(settings, prompt_for_credentials_slot, prompt);
+    settings->Release();
+    return code;
+}
+
+HRESULT apply_credential(IDispatch* client, BSTR secret) {
     IUnknown* settings = nullptr;
     HRESULT code = client->QueryInterface(password_interface, reinterpret_cast<void**>(&settings));
     if (FAILED(code)) return code;
     auto methods = *reinterpret_cast<void***>(settings);
+    // IMsTscNonScriptable::put_ClearTextPassword and ResetPassword.
+    const int slot = secret ? 3 : 12;
     static HMODULE system_control = LoadLibraryExW(L"mstscax.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     HMODULE owner = nullptr;
     if (!system_control || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCWSTR>(methods[3]), &owner) || owner != system_control) {
+        reinterpret_cast<LPCWSTR>(methods[slot]), &owner) || owner != system_control) {
         settings->Release();
         return E_ACCESSDENIED;
     }
-    BSTR secret = SysAllocString(password);
-    if (!secret) { settings->Release(); return E_OUTOFMEMORY; }
     using SetPassword = HRESULT (STDMETHODCALLTYPE *)(IUnknown*, BSTR);
-    code = reinterpret_cast<SetPassword>(methods[3])(settings, secret);
-    SecureZeroMemory(secret, SysStringByteLen(secret));
-    SysFreeString(secret);
+    using ResetPassword = HRESULT (STDMETHODCALLTYPE *)(IUnknown*);
+    code = secret ? reinterpret_cast<SetPassword>(methods[slot])(settings, secret)
+                  : reinterpret_cast<ResetPassword>(methods[slot])(settings);
     settings->Release();
     return code;
 }
@@ -266,18 +293,48 @@ HRESULT set_desktop_scale(IDispatch* client, unsigned short scale_percent) {
     return code;
 }
 
-HRESULT connect_with_size(IDispatch* client, unsigned int width, unsigned int height, const char** stage) {
+bool is_live_host(const Host* host, const IDispatch* client) {
+    for (auto current = hosts; current; current = current->next) {
+        if (current == host) return current->client == client;
+    }
+    return false;
+}
+
+HRESULT connect_with_size(Host* host, IDispatch* client, unsigned int width, unsigned int height,
+    CredentialBuffer credential, const char** stage) {
     *stage = "set desktop width";
     HRESULT code = put_number(client, L"DesktopWidth", static_cast<long>(width));
     if (FAILED(code)) return code;
     *stage = "set desktop height";
     code = put_number(client, L"DesktopHeight", static_cast<long>(height));
     if (FAILED(code)) return code;
+    if (!is_live_host(host, client)) return E_ABORT;
+    const bool supplied = credential != nullptr;
+    if (supplied || host->app_supplied_credential) {
+        if (!supplied) {
+            *stage = "enable credential prompt";
+            code = set_credential_prompt(client, true);
+            if (FAILED(code)) return code;
+        }
+        *stage = supplied ? "supply credentials" : "clear credentials";
+        code = apply_credential(client, credential.get());
+        credential.reset();
+        if (FAILED(code)) return code;
+        if (!is_live_host(host, client)) return E_ABORT;
+        host->app_supplied_credential = supplied;
+        if (supplied) {
+            *stage = "disable credential prompt";
+            code = set_credential_prompt(client, false);
+            if (FAILED(code)) return code;
+        }
+    }
     *stage = "connect";
+    if (!is_live_host(host, client)) return E_ABORT;
     return invoke(client, L"Connect", DISPATCH_METHOD, nullptr, nullptr);
 }
 
 void cancel_reconnect(Host* host) {
+    host->reconnect_credential.reset();
     if (!host->reconnect_deadline) return;
     KillTimer(host->window, reconnect_timer);
     RemovePropW(host->window, reconnect_property);
@@ -288,6 +345,7 @@ void cancel_reconnect(Host* host) {
 void CALLBACK finish_reconnect(HWND window, UINT, UINT_PTR, DWORD) {
     auto host = static_cast<Host*>(GetPropW(window, reconnect_property));
     if (!host || !host->reconnect_armed) return;
+    host->reconnect_armed = false;
     auto client = host->client;
     client->AddRef();
     int state = 0;
@@ -300,11 +358,19 @@ void CALLBACK finish_reconnect(HWND window, UINT, UINT_PTR, DWORD) {
         cancel_reconnect(host);
     } else if (state == 0) {
         // Change the desktop size after the control finishes disconnecting.
-        const auto width = host->reconnect_width;
-        const auto height = host->reconnect_height;
-        cancel_reconnect(host);
         const char* stage = nullptr;
-        connect_with_size(client, width, height, &stage);
+        const HRESULT result = connect_with_size(host, client, host->reconnect_width, host->reconnect_height,
+            std::move(host->reconnect_credential), &stage);
+        if (GetPropW(window, reconnect_property) == host) cancel_reconnect(host);
+        if (FAILED(result)) {
+            // Status polling reads the disconnected control after the timer clears.
+            char message[128];
+            std::snprintf(message, sizeof(message), "RDP ActiveX reconnect: %s failed (0x%08lX)\n",
+                stage, static_cast<unsigned long>(result));
+            OutputDebugStringA(message);
+        }
+    } else {
+        host->reconnect_armed = true;
     }
     client->Release();
 }
@@ -371,7 +437,11 @@ extern "C" long rdp_host_create(intptr_t parent, int x, int y, int width, int he
     SETTING("set color depth", put_number(host->client, L"ColorDepth", color_depth));
     SETTING("set desktop scale factor", set_desktop_scale(host->client, scale_percent));
     SETTING("configure native authentication", configure_nonscriptable(host->client, password != nullptr));
-    if (password) SETTING("supply credentials", set_password(host->client, password));
+    if (password) {
+        CredentialBuffer credential(SysAllocString(password));
+        SETTING("supply credentials", credential ? apply_credential(host->client, credential.get()) : E_OUTOFMEMORY);
+        host->app_supplied_credential = true;
+    }
     IDispatch* advanced = nullptr;
     SETTING("open advanced settings", get_object(host->client, L"AdvancedSettings9", &advanced));
     struct Property { const wchar_t* name; long value; const char* stage; };
@@ -447,21 +517,27 @@ extern "C" long rdp_host_desktop_size(void* handle, int* width, int* height) {
 }
 
 extern "C" long rdp_host_reconnect(void* handle, unsigned int width, unsigned int height,
-    int* status, const char** stage) {
+    const wchar_t* secret, int* status, const char** stage) {
     auto host = static_cast<Host*>(handle);
     int state = 0;
     *status = -1;
     *stage = "read connection status";
     HRESULT code = rdp_host_connection_state(handle, &state);
     if (FAILED(code)) return code;
-    if (state == 0) {
-        code = connect_with_size(host->client, width, height, stage);
-        if (SUCCEEDED(code)) *status = 0;
-        return code;
-    }
-    if (state != 1) {
+    if (state != 0 && state != 1) {
         *status = -2;
         return S_OK;
+    }
+    *stage = "copy reconnect credential";
+    CredentialBuffer credential(secret ? SysAllocString(secret) : nullptr);
+    if (secret && !credential) return E_OUTOFMEMORY;
+    if (state == 0) {
+        auto client = host->client;
+        client->AddRef();
+        code = connect_with_size(host, client, width, height, std::move(credential), stage);
+        client->Release();
+        if (SUCCEEDED(code)) *status = 0;
+        return code;
     }
     *stage = "schedule reconnect";
     if (!SetPropW(host->window, reconnect_property, host)) return E_FAIL;
@@ -471,6 +547,7 @@ extern "C" long rdp_host_reconnect(void* handle, unsigned int width, unsigned in
     }
     host->reconnect_width = width;
     host->reconnect_height = height;
+    host->reconnect_credential = std::move(credential);
     host->reconnect_deadline = GetTickCount64() + 8000;
     *stage = "disconnect for resize";
     auto client = host->client;

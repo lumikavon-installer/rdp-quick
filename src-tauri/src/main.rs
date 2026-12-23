@@ -740,20 +740,36 @@ fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
     manager.is_enabled().map_err(|e| e.to_string())
 }
 
-fn show(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
-        if let Some(state) = app.try_state::<AppState>() {
-            if !state.window_restored.swap(true, Ordering::AcqRel) {
-                state.workspace.restore_window(&w);
-            }
+fn show(app: &AppHandle) -> Result<(), String> {
+    let window = app.get_webview_window("main").ok_or("窗口不存在。")?;
+    if let Some(state) = app.try_state::<AppState>() {
+        if !state.window_restored.swap(true, Ordering::AcqRel) {
+            state.workspace.restore_window(&window);
         }
-        let _ = w.show();
-        if w.is_minimized().unwrap_or(false) {
-            let _ = w.unminimize();
-        }
-        let _ = w.set_focus();
-        let _ = w.emit("rdp-window-shown", ());
     }
+    window.show().map_err(|error| error.to_string())?;
+    if window.is_minimized().map_err(|error| error.to_string())? {
+        window.unminimize().map_err(|error| error.to_string())?;
+    }
+    #[cfg(windows)]
+    if !window_visible(&window) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SW_SHOW, ShowWindow};
+
+        // Tao may already consider the window shown while its HWND is hidden or iconic.
+        let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+        let show_command = if window.is_minimized().map_err(|error| error.to_string())? {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        unsafe { ShowWindow(hwnd.0, show_command) };
+        if !window_visible(&window) {
+            return Err("无法显示主窗口。".into());
+        }
+    }
+    let _ = window.set_focus();
+    let _ = window.emit("rdp-window-shown", ());
+    Ok(())
 }
 #[tauri::command]
 fn hide(app: AppHandle) -> Result<(), String> {
@@ -779,7 +795,7 @@ fn toggle_main(app: &AppHandle) -> Result<bool, String> {
         hide_main(app)?;
         return Ok(false);
     }
-    show(app);
+    show(app)?;
     Ok(true)
 }
 
@@ -810,9 +826,11 @@ extern "C" fn native_cycle(direction: i32) {
 
 fn open_search(app: &AppHandle) -> Result<(), String> {
     let target = app.clone();
-    app.run_on_main_thread(move || {
-        show(&target);
-        let _ = target.emit_to("main", "rdp-quick-search", ());
+    app.run_on_main_thread(move || match show(&target) {
+        Ok(()) => {
+            let _ = target.emit_to("main", "rdp-quick-search", ());
+        }
+        Err(error) => report(&target, error),
     })
     .map_err(|error| error.to_string())
 }
@@ -1043,6 +1061,7 @@ fn connect_embedded(
             }
             config.apply_desktop_defaults(&mut profile);
         }
+        let use_saved_credentials_on_reconnect = password.is_none();
         let secret = match password {
             Some(secret) if credentials::valid_password(&secret) => Some(secret),
             Some(_) => return Err("密码无效或过长。".into()),
@@ -1058,6 +1077,7 @@ fn connect_embedded(
             &profile,
             bounds,
             secret.as_ref().map(|secret| secret.as_str()),
+            use_saved_credentials_on_reconnect,
             !automatic,
         )?;
         Ok(profile.id)
@@ -1157,7 +1177,10 @@ fn connect_default(app: &AppHandle) {
     };
     let default_id = config.default_id.clone();
     drop(config);
-    show(app);
+    if let Err(error) = show(app) {
+        report(app, error);
+        return;
+    }
     if let Some(id) = default_id {
         let _ = app.emit("rdp-request-embedded", id);
     } else {
@@ -1185,7 +1208,9 @@ fn main() {
                 .and_then(|state| state.config.lock().ok().map(|config| config.silent_start))
                 .unwrap_or(true);
             if !requested_silence(args, silent_autostart) {
-                show(app);
+                if let Err(error) = show(app) {
+                    report(app, error);
+                }
             }
         }))
         .plugin(tauri_plugin_autostart::init(
@@ -1273,7 +1298,9 @@ fn main() {
                 .tooltip(app_name)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "toggle" => {
-                        let _ = toggle_main(app);
+                        if let Err(error) = toggle_main(app) {
+                            report(app, error);
+                        }
                     }
                     "connect" => connect_default(app),
                     "quit" => {
@@ -1294,7 +1321,10 @@ fn main() {
                             ..
                         }
                     ) {
-                        let _ = toggle_main(tray.app_handle());
+                        let app = tray.app_handle();
+                        if let Err(error) = toggle_main(app) {
+                            report(app, error);
+                        }
                     }
                 });
             if let Some(icon) = app.default_window_icon() {
@@ -1331,7 +1361,9 @@ fn main() {
             sync::start(app.handle(), directory.clone());
             control::start(app.handle(), &directory);
             if !silent || !tray_ready {
-                show(app.handle());
+                if let Err(error) = show(app.handle()) {
+                    report(app.handle(), error);
+                }
             }
             Ok(())
         })
@@ -1372,7 +1404,18 @@ fn main() {
                 WindowEvent::Resized(_)
                     if minimize_to_tray && w.is_minimized().unwrap_or(false) =>
                 {
-                    let _ = hide_main(w.app_handle());
+                    // A restore can generate resize events before it finishes changing the HWND.
+                    let window = w.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let app = window.app_handle().clone();
+                        let _ = app.run_on_main_thread(move || {
+                            if window.is_minimized().ok() == Some(true)
+                                && window.is_visible().ok() == Some(true)
+                            {
+                                let _ = hide_main(window.app_handle());
+                            }
+                        });
+                    });
                 }
                 WindowEvent::Moved(_)
                 | WindowEvent::Resized(_)
