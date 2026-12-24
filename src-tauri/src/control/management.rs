@@ -389,7 +389,7 @@ fn open(
                 Ok(json!({"requested": id, "via": via}))
             });
         }
-        ConnectionClient::Mstsc => crate::open_mstsc(profile, state)?,
+        ConnectionClient::Mstsc => crate::open_mstsc(app.clone(), profile, state)?,
         ConnectionClient::Ssh => {
             tauri::async_runtime::block_on(crate::open_ssh(profile.id, state))?;
         }

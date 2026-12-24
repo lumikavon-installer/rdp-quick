@@ -203,7 +203,12 @@ try{
      assert.deepEqual((await calls("open_ssh"))[0],{id:"profile-1"});
     await firstCard.getByRole("button",{name:"使用 MSTSC 打开 现有连接",exact:true}).click();
     await waitForCall("open_mstsc");
-    assert.deepEqual((await calls("open_mstsc"))[0],{profile:await page.evaluate(()=>window.fixture.config().profiles[0])});
+     assert.deepEqual((await calls("open_mstsc"))[0],{profile:await page.evaluate(()=>window.fixture.config().profiles[0])});
+     assert.match(await page.locator("#status").textContent(),/核对目标后勾选剪贴板和本地磁盘/);
+     const mstscError="MSTSC TLS 握手失败。请检查服务器证书。";
+     await page.evaluate(message=>window.fixture.fire("rdp-mstsc-error",message),mstscError);
+     assert.equal(await page.locator("#status").textContent(),mstscError);
+     assert.equal(await page.locator("#status").getAttribute("data-tone"),"error");
     assert.equal((await calls("connect_embedded")).length,0);
    await checkOverflow();
 
@@ -260,7 +265,7 @@ try{
     await page.locator("#session-open-mstsc").click();
     await waitForCall("open_mstsc",2);
     assert.deepEqual((await calls("open_mstsc"))[1],{profile:first.profile});
-    assert.equal(await page.locator('#session-tabs [aria-selected="true"]').textContent(),"临时连接");
+    assert.equal(await page.locator('#session-list .session-list-item[aria-current="true"] strong').textContent(),"临时连接");
     await checkOverflow();
    await page.locator("#back-connections").click();
    await page.locator("#connections-view").waitFor({state:"visible"});
@@ -282,7 +287,7 @@ try{
     await page.locator("#connections-view").waitFor({state:"visible"});
     await page.locator("#sessions-return").click();
     await page.locator("#session-view").waitFor({state:"visible"});
-    assert.equal(await page.locator("#session-tabs [role=tab]").count(),0);
+    assert.equal(await page.locator("#session-list .session-tab-close").count(),0);
     assert.equal(await page.locator("#session-list .session-list-item").filter({hasText:"现有连接"}).locator("small").first().textContent(),"待连接");
     await page.locator("#back-connections").click();
     await page.locator("#connections-view").waitFor({state:"visible"});
@@ -306,9 +311,16 @@ try{
     await setEditorValue("color_depth","16");
     await editorField("width").fill("1920");
     await editorField("height").fill("1080");
-   await page.locator("[name=password]").fill("saved-placeholder");
-   await page.locator("#save").click();
-   await page.locator("#editor-dialog").waitFor({state:"hidden"});
+    await page.locator("[name=password]").fill("saved-placeholder");
+    const connectionsBeforeSave=(await calls("connect_embedded")).length;
+    await page.locator("#save-connect").click();
+    await page.locator("#editor-dialog").waitFor({state:"hidden"});
+    await waitForCall("connect_embedded",connectionsBeforeSave+1);
+    const savedConnection=(await calls("connect_embedded")).at(-1);
+    assert.equal(savedConnection.profile.id,"profile-1");
+    assert.equal(savedConnection.profile.user,"test");
+    assert.ok(!Object.hasOwn(savedConnection,"password"),"the native client reads the saved credential");
+    assert.equal(await editorField("password").inputValue(),"");
    const saved=(await calls("save_config")).find(args=>args.credential);
    assert.deepEqual(saved.credential,{action:"set",id:"profile-1",password:"saved-placeholder"});
    assert.ok(!JSON.stringify(saved.config).includes("saved-placeholder"));
@@ -316,9 +328,11 @@ try{
     assert.equal((await page.evaluate(()=>window.fixture.config())).profiles.find(profile=>profile.id==="profile-1").group_id,group.id);
     const profileSettings=await page.evaluate(()=>window.fixture.config().profiles.find(profile=>profile.id==="profile-1"));
     assert.deepEqual({width:profileSettings.width,height:profileSettings.height},{width:1920,height:1080});
-    for(const [name,value] of Object.entries({redirect_clipboard:false,redirect_drives:false,redirect_printers:true,redirect_smart_cards:true,scale_percent:125,color_depth:16}))
-     assert.equal(profileSettings.advanced[name],value,`${name} persisted`);
-    await editProfile("现有连接");
+     for(const [name,value] of Object.entries({redirect_clipboard:false,redirect_drives:false,redirect_printers:true,redirect_smart_cards:true,scale_percent:125,color_depth:16}))
+      assert.equal(profileSettings.advanced[name],value,`${name} persisted`);
+     await page.locator("#disconnect-session").click();
+     await page.locator("#connections-view").waitFor({state:"visible"});
+     await editProfile("现有连接");
     await openSshEditor();
     assert.equal(await page.locator("#forget-ssh-credential-label").isVisible(),false,"RDP credential must not imply an SSH credential");
     for(const [name,value] of [["ssh_port","2222"],["ssh_username","ssh-user"],["ssh_identity_file","C:\\keys\\id_ed25519"],["ssh_certificate_file","C:\\keys\\id_ed25519-cert.pub"],["ssh_password","ssh-fixture-placeholder"]])
@@ -396,8 +410,8 @@ try{
    await page.evaluate(groupId=>window.fixture.prepareRestore({selected_group:groupId,session_ids:["profile-1","profile-2"],active_session:"profile-2",show_sessions:true}),group.id);
    await page.reload();
    await page.locator("#session-view").waitFor({state:"visible"});
-   assert.deepEqual(await page.locator("#session-tabs [role=tab]").allTextContents(),["现有连接","第二连接"]);
-   assert.equal(await page.getByRole("tab",{name:"第二连接"}).getAttribute("aria-selected"),"true");
+   assert.deepEqual(await page.locator("#session-list .session-list-item strong").allTextContents(),["现有连接","第二连接"]);
+   assert.equal(await page.locator("#session-list .session-list-item").filter({hasText:"第二连接"}).getAttribute("aria-current"),"true");
    await page.waitForTimeout(250);
    assert.equal((await calls("connect_embedded")).length,0,"hidden window must not reconnect");
    await page.evaluate(()=>window.fixture.fire("rdp-window-shown"));
@@ -412,11 +426,18 @@ try{
       assert.equal(restored[0].profile.advanced[name],value,`${name} reaches restored connection`);
     assert.equal(restored[0].savedOnly,true);
     assert.ok(!Object.hasOwn(restored[0],"password"));
-    await page.locator("#session-group").selectOption("all");
     const sessionItem=name=>page.locator("#session-list .session-list-item").filter({hasText:name});
     await sessionItem("现有连接").locator(".session-dot.online").waitFor();
     assert.equal(await sessionItem("第二连接").locator(".session-dot.offline").count(),1);
-     assert.deepEqual(await page.locator("#session-list .session-list-heading").allTextContents(),["活动连接1","待连接1"]);
+     assert.deepEqual(await page.locator("#session-list .session-group-name").allTextContents(),["工作","未分组"]);
+     assert.equal(await sessionItem("现有连接").locator("xpath=ancestor::section[contains(@class,'session-group')]").locator(".session-group-name").textContent(),"工作");
+     assert.equal(await sessionItem("第二连接").locator("xpath=ancestor::section[contains(@class,'session-group')]").locator(".session-group-name").textContent(),"未分组");
+     const workGroup=page.locator("#session-list .session-list-heading").filter({hasText:"工作"});
+     await workGroup.click();
+     assert.equal(await workGroup.getAttribute("aria-expanded"),"false");
+     assert.equal(await sessionItem("现有连接").isVisible(),false);
+     await workGroup.click();
+     assert.equal(await sessionItem("现有连接").isVisible(),true);
      assert.equal(await sessionItem("第二连接").locator("small").first().textContent(),"待连接");
     await page.locator("#session-search").fill("第二");
     assert.equal(await sessionItem("现有连接").count(),0);
@@ -425,19 +446,19 @@ try{
     await sessionItem("第二连接").click();
     await waitForCall("connect_embedded",2);
     await sessionItem("第二连接").locator(".session-dot.online").waitFor();
-    assert.equal(await page.getByRole("tab",{name:"第二连接"}).getAttribute("aria-selected"),"true");
+    assert.equal(await page.locator("#session-list .session-list-item").filter({hasText:"第二连接"}).getAttribute("aria-current"),"true");
     const connectionCount=(await calls("connect_embedded")).length;
     const disconnectionCount=(await calls("disconnect_embedded")).length;
      await sessionItem("现有连接").click();
-     assert.equal(await page.getByRole("tab",{name:"现有连接"}).getAttribute("aria-selected"),"true");
+     assert.equal(await page.locator("#session-list .session-list-item").filter({hasText:"现有连接"}).getAttribute("aria-current"),"true");
      await page.keyboard.press("Alt+ArrowRight");
-     await page.waitForFunction(()=>document.querySelector('#session-tabs [aria-selected="true"]').textContent.includes("第二连接"));
+     await page.waitForFunction(()=>document.querySelector('#session-list .session-list-item[aria-current="true"] strong').textContent.includes("第二连接"));
      await page.keyboard.press("Alt+ArrowLeft");
-     await page.waitForFunction(()=>document.querySelector('#session-tabs [aria-selected="true"]').textContent.includes("现有连接"));
+     await page.waitForFunction(()=>document.querySelector('#session-list .session-list-item[aria-current="true"] strong').textContent.includes("现有连接"));
      await page.evaluate(()=>window.fixture.fire("rdp-cycle-session",1));
-     await page.waitForFunction(()=>document.querySelector('#session-tabs [aria-selected="true"]').textContent.includes("第二连接"));
+     await page.waitForFunction(()=>document.querySelector('#session-list .session-list-item[aria-current="true"] strong').textContent.includes("第二连接"));
      await page.evaluate(()=>window.fixture.fire("rdp-cycle-session",-1));
-     await page.waitForFunction(()=>document.querySelector('#session-tabs [aria-selected="true"]').textContent.includes("现有连接"));
+     await page.waitForFunction(()=>document.querySelector('#session-list .session-list-item[aria-current="true"] strong').textContent.includes("现有连接"));
      await page.waitForFunction(()=>window.fixture.calls.filter(([command])=>command==="present_embedded").at(-1)?.[1].id==="profile-1");
      const profileResolution=await page.evaluate(()=>{
       const {width,height}=window.fixture.config().profiles.find(profile=>profile.id==="profile-1");
@@ -498,10 +519,10 @@ try{
      assert.equal(await page.locator("#fullscreen-menu-toggle").isVisible(),true);
      await page.locator("#fullscreen-menu-toggle").click();
      await page.locator("#fullscreen-next").click();
-     await page.waitForFunction(()=>document.querySelector('#session-tabs [aria-selected="true"]').textContent.includes("第二连接"));
+     await page.waitForFunction(()=>document.querySelector('#session-list .session-list-item[aria-current="true"] strong').textContent.includes("第二连接"));
      await page.locator("#fullscreen-menu-toggle").click();
      await page.locator("#fullscreen-previous").click();
-     await page.waitForFunction(()=>document.querySelector('#session-tabs [aria-selected="true"]').textContent.includes("现有连接"));
+     await page.waitForFunction(()=>document.querySelector('#session-list .session-list-item[aria-current="true"] strong').textContent.includes("现有连接"));
      await page.waitForFunction(()=>document.getElementById("session-status").textContent==="已连接");
       const reconnectBeforeExit=(await calls("rdp_reconnect")).length;
       const resolutionSavesBeforeExit=(await calls("rdp_save_resolution")).length;
@@ -568,8 +589,7 @@ try{
     await page.waitForFunction(()=>window.fixture.calls.filter(([command])=>command==="present_embedded").at(-1)?.[1].id==="profile-1");
     assert.equal((await calls("connect_embedded")).length,connectionCount,"display changes must not reconnect");
     assert.equal((await calls("disconnect_embedded")).length,disconnectionCount,"display changes must not disconnect");
-    await page.locator("#session-group").selectOption(group.id);
-    assert.equal(await sessionItem("第二连接").count(),0);
+     assert.equal(await sessionItem("第二连接").count(),1);
     assert.equal(await sessionItem("现有连接").count(),1);
     await page.locator("#back-connections").click();
    assert.equal(await page.locator("#groups .group-button").filter({hasText:"工作"}).getAttribute("aria-current"),"true");
@@ -772,18 +792,17 @@ try{
 
      await sortItem("profiles","sort-5").getByRole("button",{name:"连接 排序连接五",exact:true}).click();
      await page.waitForFunction(()=>document.getElementById("session-status").textContent==="已连接");
-     assert.deepEqual(await page.locator("#session-group option").evaluateAll(options=>options.map(option=>option.value)),["all","ungrouped","group-c","group-a","group-b"]);
+     assert.deepEqual(await page.locator("#session-list .session-group-name").allTextContents(),["排序丙","排序甲","排序乙","未分组"]);
      saveCount=(await calls("save_config")).length;
-      await dragBefore("session-list","sort-5","sort-1",{feedback:false});
-     assert.equal((await calls("save_config")).length,saveCount,"session drag cannot cross activity sections");
+      await dragBefore("session-list","sort-5","sort-2",{feedback:false});
+     assert.equal((await calls("save_config")).length,saveCount,"session drag cannot cross groups");
        await dragBefore("session-list","sort-3","sort-1");
-       await waitForOrder("profiles",["sort-5","sort-3","sort-1","sort-2","sort-4"]);
+        await waitForOrder("profiles",["sort-5","sort-3","sort-2","sort-4","sort-1"]);
        assert.equal(await sortItem("session-list","sort-5").locator(".session-list-item").getAttribute("aria-current"),"true");
 
-       // A filtered pending target must connect without modifying saved profiles.
+       // A pending target in another group must connect without modifying saved profiles.
        const profilesBeforePending=await page.evaluate(()=>window.fixture.config().profiles);
-       await page.locator("#session-group").selectOption("group-b");
-       assert.equal(await sortItem("session-list","sort-5").count(),0);
+       assert.equal(await sortItem("session-list","sort-5").count(),1);
        assert.equal(await sortItem("session-list","sort-2").count(),1);
        assert.equal(await sortItem("session-list","sort-2").locator(".session-list-item small").first().textContent(),"待连接");
        const connectionsBeforePending=(await calls("connect_embedded")).length;
@@ -794,16 +813,15 @@ try{
        assert.deepEqual({width:pendingConnection.profile.width,height:pendingConnection.profile.height},{width:null,height:null},"pending target inherits the global resolution in the backend");
        await sortItem("session-list","sort-2").locator(".session-dot.online").waitFor();
        assert.deepEqual(await page.evaluate(()=>window.fixture.config().profiles),profilesBeforePending,"connecting a pending target preserves the saved list");
-       await page.getByRole("tab",{name:"排序连接五",exact:true}).click();
-       await page.waitForFunction(()=>document.querySelector('#session-tabs [aria-selected="true"]')?.textContent.includes("排序连接五"));
+       await sortItem("session-list","sort-5").locator(".session-list-item").click();
+       await page.waitForFunction(()=>document.querySelector('#session-list .session-list-item[aria-current="true"] strong')?.textContent.includes("排序连接五"));
        const disconnectsBeforeClose=(await calls("disconnect_embedded")).length;
        await page.getByRole("button",{name:"关闭会话 排序连接二",exact:true}).click();
        await waitForCall("disconnect_embedded",disconnectsBeforeClose+1);
        assert.deepEqual((await calls("disconnect_embedded")).at(-1),{id:"sort-2"},"the close button disconnects its own target");
-       await page.waitForFunction(()=>!Array.from(document.querySelectorAll('#session-tabs [role="tab"]')).some(tab=>tab.textContent.includes("排序连接二")));
-       assert.equal(await page.getByRole("tab",{name:"排序连接五",exact:true}).getAttribute("aria-selected"),"true","closing a background tab keeps the active tab");
+       await page.waitForFunction(()=>!document.querySelector('[aria-label="关闭会话 排序连接二"]'));
+       assert.equal(await sortItem("session-list","sort-5").locator(".session-list-item").getAttribute("aria-current"),"true","closing a background tab keeps the active tab");
        assert.deepEqual(await page.evaluate(()=>window.fixture.config().profiles),profilesBeforePending,"closing a session preserves the saved list");
-       await page.locator("#session-group").selectOption("all");
 
       if(viewport.width===1040&&devMode){
        await page.locator("#back-connections").click();

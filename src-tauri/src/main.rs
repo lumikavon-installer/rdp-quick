@@ -969,7 +969,7 @@ fn embedded_parent(window: &WebviewWindow) -> Result<isize, String> {
 }
 
 #[tauri::command]
-fn open_mstsc(profile: Profile, state: State<AppState>) -> Result<(), String> {
+fn open_mstsc(app: AppHandle, profile: Profile, state: State<AppState>) -> Result<(), String> {
     #[cfg(windows)]
     {
         let mut profile = Profile {
@@ -982,11 +982,17 @@ fn open_mstsc(profile: Profile, state: State<AppState>) -> Result<(), String> {
             .lock()
             .map_err(|_| "配置暂不可用。")?
             .apply_desktop_defaults(&mut profile);
-        mstsc::open(&profile.mstsc_file()?)
+        let endpoint = profile.endpoint();
+        mstsc::open(&profile.mstsc_file()?, move || {
+            let message = format!(
+                "MSTSC 与 {endpoint} 的 TLS 握手失败。请检查 RDP 服务器证书是否受 Windows 信任，以及连接地址是否与证书名称匹配。"
+            );
+            let _ = app.emit_to("main", "rdp-mstsc-error", message);
+        })
     }
     #[cfg(not(windows))]
     {
-        let _ = (profile, state);
+        let _ = (app, profile, state);
         Err("使用 mstsc 打开仅支持 Windows。".into())
     }
 }

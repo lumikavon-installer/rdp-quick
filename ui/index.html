@@ -249,8 +249,6 @@
     <section id="session-view" class="session-view" hidden>
       <aside class="session-sidebar" aria-label="远程连接">
         <div class="session-sidebar-head">远程连接</div>
-        <label class="session-filter-label" for="session-group">连接分组</label>
-        <select id="session-group" aria-label="筛选连接分组"></select>
         <label class="session-filter-label" for="session-search"
           >搜索连接</label
         >
@@ -269,12 +267,6 @@
             连接列表
           </button>
           <div class="session-summary">
-            <div
-              id="session-tabs"
-              class="session-tabs"
-              role="tablist"
-              aria-label="远程会话"
-            ></div>
             <div class="session-display">
               <span id="session-status" class="muted" role="status"></span>
               <span
@@ -486,7 +478,7 @@
                 autocomplete="new-password"
             /></label>
             <p id="credential-hint" class="muted">
-              点击「保存」可保存密码。点击「连接」仅用一次。
+              请输入 RDP 密码并选择「保存并连接」，之后连接和重连会自动使用该密码。
             </p>
             <label id="forget-credential-label" class="setting" hidden
               ><input name="forget_credential" type="checkbox" />
@@ -574,6 +566,7 @@
         </div>
         <div class="actions">
           <button id="connect" type="submit">连接</button
+          ><button id="save-connect" type="button" class="soft">保存并连接</button
           ><button id="save" type="button" class="soft">保存</button
           ><button id="set-default" type="button" class="soft">设为默认</button
           ><button id="delete" type="button" class="danger">删除</button>

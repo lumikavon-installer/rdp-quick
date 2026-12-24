@@ -521,7 +521,6 @@ kbd,
   overflow: hidden;
   clip-path: inset(50%);
 }
-.session-sidebar select,
 .session-sidebar input {
   margin: 0 0 8px;
 }
@@ -531,11 +530,25 @@ kbd,
 }
 .session-list-heading {
   display: flex;
-  justify-content: space-between;
-  padding: 16px 8px 6px;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 12px 8px 6px;
+  text-align: left;
+  background: transparent;
   color: var(--sub);
   font-size: 12px;
   font-weight: 700;
+}
+.session-group-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-group-items {
+  padding-left: 10px;
 }
 .session-list-item {
   display: flex;
@@ -638,39 +651,12 @@ kbd,
 .session-ssh-action:has(> [hidden]) {
   display: none;
 }
-.session-tabs {
-  display: flex;
-  gap: 4px;
-  flex: 1;
-  min-width: 0;
-  overflow: auto;
-}
-.session-tab-row {
-  display: flex;
-  flex: 0 0 auto;
-  border-radius: 6px;
-  background: #1c2b3d;
-}
-.session-tab-row:has(.session-tab[aria-selected="true"]) {
-  background: #294b69;
-}
-.session-tab {
-  max-width: 180px;
-  padding-block: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  border-radius: 6px 0 0 6px;
-  background: transparent;
-  color: var(--sub);
-}
-.session-tab[aria-selected="true"] {
-  color: #e3f5ff;
-}
 .session-tab-close {
   display: grid;
   place-items: center;
   width: 30px;
+  height: 30px;
+  flex: none;
   padding: 0;
   border-radius: 0 6px 6px 0;
   background: transparent;
@@ -684,7 +670,7 @@ kbd,
   width: 14px;
   height: 14px;
 }
-.session-tab-row button:focus-visible {
+.session-list-row button:focus-visible {
   outline-offset: -2px;
 }
 .embedded-surface {
@@ -934,9 +920,6 @@ input[readonly] {
     flex-basis: 100%;
     height: 42px;
     order: 1;
-  }
-  .session-tabs {
-    scrollbar-width: thin;
   }
   .session-display {
     flex: 0 0 min(205px, 63%);

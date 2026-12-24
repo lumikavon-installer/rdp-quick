@@ -416,9 +416,16 @@ function profileEndpoint(profile) {
   return `${host}:${profile.port}`;
 }
 async function openMstsc(profile) {
+  const { redirect_clipboard, redirect_drives } = { ...advancedDefaults, ...profile.advanced };
+  const resources = [
+    redirect_clipboard && "剪贴板",
+    redirect_drives && "本地磁盘",
+  ].filter(Boolean);
+  announce(resources.length
+    ? `正在打开 Windows 远程桌面连接。若出现安全提示，请核对目标后勾选${resources.join("和")}。`
+    : "正在打开 Windows 远程桌面连接…");
   try {
     await invoke("open_mstsc", { profile });
-    announce("已启动 Windows 远程桌面连接。");
   } catch (error) {
     announce(error, true);
   }
@@ -559,7 +566,8 @@ function refresh() {
     !canSave || saving || !exists || active === config.default_id;
   $("delete").disabled = !canSave || saving || !exists;
   $("save").disabled = !canSave || saving;
-  $("connect").disabled = !platform || connecting;
+  $("connect").disabled = !platform || saving || connecting || reconnecting;
+  $("save-connect").disabled = $("save").disabled || $("connect").disabled;
   $("group-new").disabled = !canSave || saving;
   fields.width.placeholder = config.default_width;
   fields.height.placeholder = config.default_height;
@@ -746,8 +754,8 @@ async function showProfile(profile) {
     (config.groups.some((g) => g.id === selectedGroup) ? selectedGroup : "");
   const hasCredential = Boolean(profile && savedPasswordIds.has(profile.id));
   $("credential-hint").textContent = hasCredential
-    ? "已保存密码。留空可继续使用。填写新密码后，点击「连接」仅用一次。"
-    : "点击「保存」可保存密码。点击「连接」仅用一次。";
+    ? "留空会继续使用已保存的 RDP 密码。新密码可通过「保存并连接」更新。"
+    : "请输入 RDP 密码并选择「保存并连接」，之后连接和重连会自动使用该密码。";
   $("forget-credential-label").hidden = !hasCredential;
   const ssh = profile && config.ssh_profiles[profile.id];
   for (const [key, fallback] of Object.entries(sshDefaults))
@@ -791,114 +799,89 @@ function profile() {
     advanced,
   };
 }
+const collapsedSessionGroups = new Set();
 function renderSessionList() {
-  const group = $("session-group");
-  group.replaceChildren(
-    new Option("全部分组", "all"),
-    new Option("未分组", "ungrouped"),
-    ...config.groups.map((item) => new Option(item.name, item.id)),
-  );
-  group.value = selectedGroup;
   const search = $("session-search").value.trim().toLocaleLowerCase();
   const matches = (profile) =>
-    matchesSelectedGroup(profile) &&
-    `${profile.name} ${profileEndpoint(profile)}`
-      .toLocaleLowerCase()
-      .includes(search);
-  const byId = new Map(config.profiles.map((profile) => [profile.id, profile]));
-  const live = sessions.filter(
-    (session) =>
-      session.live &&
-      session.state !== "disconnected" &&
-      matches(byId.get(session.id) ?? session.profile),
-  );
-  const profileOrder = new Map(
-    config.profiles.map((profile, index) => [profile.id, index]),
-  );
-  const savedLive = live
-    .filter(
-      (session) =>
-        session.saved && sameIdentity(session.profile, byId.get(session.id)),
-    )
-    .sort(
-      (left, right) => profileOrder.get(left.id) - profileOrder.get(right.id),
-    );
-  let savedIndex = 0;
-  for (let index = 0; index < live.length; index++) {
-    if (
-      live[index].saved &&
-      sameIdentity(live[index].profile, byId.get(live[index].id))
-    )
-      live[index] = savedLive[savedIndex++];
+    `${profile.name} ${profileEndpoint(profile)}`.toLocaleLowerCase().includes(search);
+  const sessionsById = new Map(sessions.map((session) => [session.id, session]));
+  const profilesById = new Map(config.profiles.map((profile) => [profile.id, profile]));
+  const entries = config.profiles.map((profile) => {
+    const session = sessionsById.get(profile.id);
+    return { profile, session: session && sameIdentity(session.profile, profile) ? session : null, saved: true };
+  });
+  for (const session of sessions) {
+    if (!sameIdentity(session.profile, profilesById.get(session.id)))
+      entries.push({ profile: session.profile, session, saved: false });
   }
-  const liveIds = new Set(live.map((session) => session.id));
-  const offline = config.profiles.filter(
-    (profile) => !liveIds.has(profile.id) && matches(profile),
-  );
+  const groups = [
+    ...config.groups.map((group) => ({ id: group.id, name: group.name })),
+    { id: null, name: "未分组" },
+  ];
+  const groupIds = new Set(config.groups.map((group) => group.id));
   const list = $("session-list");
   list.replaceChildren();
-  for (const [title, entries, online] of [
-    ["活动连接", live, true],
-    ["待连接", offline, false],
-  ]) {
-    const heading = make("div", null, "session-list-heading");
-    heading.append(make("span", title), make("span", String(entries.length)));
-    list.append(heading);
-    for (const entry of entries) {
-      const profile = online ? (byId.get(entry.id) ?? entry.profile) : entry;
+  for (const group of groups) {
+    const groupEntries = entries.filter(({ profile }) => {
+      const groupId = groupIds.has(profile.group_id) ? profile.group_id : null;
+      return groupId === group.id && matches(profile);
+    });
+    if (search && !groupEntries.length) continue;
+    const section = make("section", null, "session-group");
+    const expanded = !collapsedSessionGroups.has(group.id);
+    const heading = make("button", null, "session-list-heading");
+    heading.type = "button";
+    heading.setAttribute("aria-expanded", String(expanded));
+    heading.append(make("span", expanded ? "▾" : "▸", "session-group-chevron"),
+      make("span", group.name, "session-group-name"), make("span", String(groupEntries.length)));
+    heading.onclick = () => {
+      if (collapsedSessionGroups.has(group.id)) collapsedSessionGroups.delete(group.id);
+      else collapsedSessionGroups.add(group.id);
+      renderSessionList();
+      [...list.querySelectorAll(".session-list-heading")].find((button) => button.dataset.groupId === (group.id ?? ""))?.focus();
+    };
+    heading.dataset.groupId = group.id ?? "";
+    section.append(heading);
+    const rows = make("div", null, "session-group-items");
+    rows.hidden = !expanded;
+    for (const { profile, session, saved } of groupEntries) {
+      const online = session?.live && session.state !== "disconnected";
       const button = make("button", null, "session-list-item");
       button.type = "button";
-      button.setAttribute(
-        "aria-current",
-        String(online && entry.id === currentSession),
-      );
-      button.disabled = !platform || closingSessions.has(entry.id) ||
-        (!online && (connecting || reconnecting));
+      button.setAttribute("aria-current", String(Boolean(session && session.id === currentSession)));
+      button.disabled = !platform || closingSessions.has(profile.id) || (!online && (connecting || reconnecting));
       const details = make("span", null, "session-list-details");
-      details.append(
-        make("strong", profile.name),
-        make(
-          "small",
-          online
-            ? entry.detached
-              ? "独立窗口"
-              : entry.state === "connecting"
-                ? "正在连接"
-                : "已连接"
-            : "待连接",
-        ),
-      );
+      details.append(make("strong", profile.name), make("small", online
+        ? session.detached ? "独立窗口" : session.state === "connecting" ? "正在连接" : "已连接"
+        : session?.state === "disconnected" ? "已断开" : "待连接"));
       if (!online) {
         const endpoint = profileEndpoint(profile);
         details.append(make("small", endpoint, "session-list-address"));
         button.title = endpoint;
       }
-      button.append(
-        rdpIcon("group-icon"),
-        details,
-        make("span", null, `session-dot ${online ? "online" : "offline"}`),
-      );
-      button.onclick = () =>
-        online ? void selectSession(entry) : void connect(profile);
+      button.append(rdpIcon("group-icon"), details,
+        make("span", null, `session-dot ${online ? "online" : "offline"}`));
+      button.onclick = () => online ? void selectSession(session) : void connect(profile);
       const row = make("div", null, "session-list-row");
-      if (
-        !online ||
-        (entry.saved && sameIdentity(entry.profile, byId.get(entry.id)))
-      )
-        row.append(
-          sortHandle(
-            row,
-            profile.id,
-            `session:${online}:${selectedGroup}:${search}`,
-            profile.name,
-          ),
-        );
+      if (saved) row.append(sortHandle(row, profile.id, `session:${group.id}:${search}`, profile.name));
       row.append(button);
-      list.append(row);
+      if (session) {
+        const close = make("button", null, "session-tab-close");
+        close.type = "button";
+        close.title = `关闭会话 ${session.name}`;
+        close.setAttribute("aria-label", close.title);
+        close.append(actionIcon("close"));
+        close.disabled = connecting || reconnecting || closingSessions.has(session.id);
+        close.onclick = () => void disconnectSession(session.id, document.activeElement === close);
+        row.append(close);
+      }
+      rows.append(row);
     }
-    if (!entries.length)
-      list.append(make("p", "暂无连接", "session-list-empty"));
+    if (!groupEntries.length) rows.append(make("p", "暂无连接", "session-list-empty"));
+    section.append(rows);
+    list.append(section);
   }
+  if (!list.children.length) list.append(make("p", "没有匹配的连接", "session-list-empty"));
 }
 async function selectSession(session) {
   if (closingSessions.has(session.id)) return;
@@ -927,30 +910,7 @@ function cycleSession(direction) {
   if (live[next].id !== currentSession) void selectSession(live[next]);
 }
 function renderSessions() {
-  const tabs = $("session-tabs");
-  tabs.replaceChildren();
   const busy = connecting || reconnecting;
-  for (const session of sessions) {
-    const closing = closingSessions.has(session.id);
-    const row = make("div", null, "session-tab-row");
-    row.setAttribute("role", "presentation");
-    const tab = make("button", session.name, "session-tab");
-    tab.type = "button";
-    tab.title = session.name;
-    tab.disabled = closing;
-    tab.setAttribute("role", "tab");
-    tab.setAttribute("aria-selected", String(session.id === currentSession));
-    tab.onclick = () => void selectSession(session);
-    const close = make("button", null, "session-tab-close");
-    close.type = "button";
-    close.title = `关闭会话 ${session.name}`;
-    close.setAttribute("aria-label", close.title);
-    close.append(actionIcon("close"));
-    close.disabled = busy || closing;
-    close.onclick = () => void disconnectSession(session.id, document.activeElement === close);
-    row.append(tab, close);
-    tabs.append(row);
-  }
   const session = sessions.find((item) => item.id === currentSession);
   const closing = closingSessions.has(currentSession);
   $("disconnect-session").disabled = !session || busy || closing;
@@ -1460,7 +1420,7 @@ form.addEventListener("submit", (event) => {
   }
 });
 $("new").onclick = () => void showProfile(null);
-$("save").onclick = async () => {
+async function saveEditor(connectAfterSave) {
   try {
     if (active && editorProfileSnapshot !== connectionEditSnapshot(active)) {
       announce("此连接已更新。请重新打开编辑窗口后再保存。", true);
@@ -1500,6 +1460,10 @@ $("save").onclick = async () => {
       dirty = false;
       clearEditorPasswords();
       $("editor-dialog").close();
+      if (connectAfterSave) {
+        const savedProfile = config.profiles.find((item) => item.id === p.id);
+        if (savedProfile) await connectEmbedded(savedProfile, undefined, false, true);
+      }
     }
   } catch (error) {
     announce(error.message, true);
@@ -1742,12 +1706,12 @@ async function detachSession() {
     announce(error, true);
   }
 }
-$("session-group").onchange = (event) => {
-  selectedGroup = event.target.value;
-  refresh();
-  persistWorkspace();
-};
-$("session-search").oninput = renderSessionList;
+$("session-search").oninput = () => {
+  if ($("session-search").value.trim()) collapsedSessionGroups.clear();
+  renderSessionList();
+}
+$("save").onclick = () => void saveEditor(false);
+$("save-connect").onclick = () => void saveEditor(true);
 $("fullscreen-session").onclick = () => void setFullscreen(!fullscreen);
 $("detach-session").onclick = () => void detachSession();
 $("focus-detached").onclick = () => void detachSession();
@@ -1972,7 +1936,7 @@ async function disconnectSession(id = currentSession, focusTab = false) {
   scheduleSurface();
   persistWorkspace();
   if (focusTab && sessionVisible && document.activeElement === document.body)
-    $("session-tabs").querySelector('[aria-selected="true"]')?.focus();
+    $("session-list").querySelector('[aria-current="true"]')?.focus();
   void updateSessionStatus();
 }
 $("disconnect-session").onclick = () => void disconnectSession();
@@ -2040,6 +2004,7 @@ window.addEventListener("beforeunload", () => {
   }
   try {
     await api.event.listen("rdp-status", (event) => announce(event.payload));
+    await api.event.listen("rdp-mstsc-error", (event) => announce(event.payload, true));
     await api.event.listen("rdp-cycle-session", (event) => {
       if (event.payload === -1 || event.payload === 1)
         cycleSession(event.payload);
