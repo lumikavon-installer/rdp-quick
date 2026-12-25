@@ -352,7 +352,32 @@ fn checked_workspace(mut workspace: Workspace, config: &Config) -> Workspace {
 }
 
 fn window_visible(window: &WebviewWindow) -> bool {
-    window.is_visible().ok() == Some(true) && window.is_minimized().ok() == Some(false)
+    if window.is_visible().ok() != Some(true) || window.is_minimized().ok() != Some(false) {
+        return false;
+    }
+    #[cfg(windows)]
+    return window_on_monitor(window);
+    #[cfg(not(windows))]
+    true
+}
+
+#[cfg(windows)]
+fn window_on_monitor(window: &WebviewWindow) -> bool {
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect},
+        UI::WindowsAndMessaging::GetWindowRect,
+    };
+
+    let Ok(hwnd) = window.hwnd() else {
+        return false;
+    };
+    let mut bounds = RECT::default();
+    // A window can retain the minimized position (-32000, -32000) without being iconic.
+    unsafe {
+        GetWindowRect(hwnd.0, &mut bounds) != 0
+            && !MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL).is_null()
+    }
 }
 
 fn load(path: &Path) -> Result<Config, String> {
@@ -742,27 +767,31 @@ fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
 
 fn show(app: &AppHandle) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("窗口不存在。")?;
-    if let Some(state) = app.try_state::<AppState>() {
-        if !state.window_restored.swap(true, Ordering::AcqRel) {
-            state.workspace.restore_window(&window);
-        }
-    }
-    window.show().map_err(|error| error.to_string())?;
+    let state = app.try_state::<AppState>();
     if window.is_minimized().map_err(|error| error.to_string())? {
         window.unminimize().map_err(|error| error.to_string())?;
     }
+    if let Some(state) = &state {
+        if !state.window_restored.swap(true, Ordering::AcqRel) {
+            state.workspace.restore_window(&window, false);
+        }
+    }
+    window.show().map_err(|error| error.to_string())?;
     #[cfg(windows)]
-    if !window_visible(&window) {
+    {
         use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, SW_SHOW, ShowWindow};
 
-        // Tao may already consider the window shown while its HWND is hidden or iconic.
-        let hwnd = window.hwnd().map_err(|error| error.to_string())?;
-        let show_command = if window.is_minimized().map_err(|error| error.to_string())? {
-            SW_RESTORE
-        } else {
-            SW_SHOW
-        };
-        unsafe { ShowWindow(hwnd.0, show_command) };
+        let minimized = window.is_minimized().map_err(|error| error.to_string())?;
+        if minimized || !window.is_visible().map_err(|error| error.to_string())? {
+            // Tao may already consider the window shown while its HWND is hidden or iconic.
+            let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+            unsafe { ShowWindow(hwnd.0, if minimized { SW_RESTORE } else { SW_SHOW }) };
+        }
+        if !window_on_monitor(&window) {
+            if let Some(state) = &state {
+                state.workspace.restore_window(&window, true);
+            }
+        }
         if !window_visible(&window) {
             return Err("无法显示主窗口。".into());
         }
@@ -1229,20 +1258,27 @@ fn main() {
                     if event.state() != ShortcutState::Released {
                         return;
                     }
-                    if shortcut.id() == quick_id {
-                        connect_default(app);
-                    } else if app.try_state::<AppState>().is_some_and(|state| {
-                        state.config.lock().ok().is_some_and(|config| {
-                            config
-                                .registered_panel_shortcut()
-                                .ok()
-                                .flatten()
-                                .is_some_and(|panel| panel.id() == shortcut.id())
-                        })
-                    }) {
-                        if let Err(error) = toggle_main(app) {
-                            report(app, error);
+                    let shortcut_id = shortcut.id();
+                    let app_handle = app.clone();
+                    if let Err(error) = app.run_on_main_thread(move || {
+                        let app = &app_handle;
+                        if shortcut_id == quick_id {
+                            connect_default(app);
+                        } else if app.try_state::<AppState>().is_some_and(|state| {
+                            state.config.lock().ok().is_some_and(|config| {
+                                config
+                                    .registered_panel_shortcut()
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|panel| panel.id() == shortcut_id)
+                            })
+                        }) {
+                            if let Err(error) = toggle_main(app) {
+                                report(app, error);
+                            }
                         }
+                    }) {
+                        report(app, error.to_string());
                     }
                 })
                 .build(),

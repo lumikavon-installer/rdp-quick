@@ -9,7 +9,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tauri::{PhysicalPosition, PhysicalSize, WebviewWindow, window::Monitor};
+use tauri::{LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewWindow, window::Monitor};
 
 const MAX_FILE_SIZE: u64 = 262_144;
 const SAVE_DELAY: Duration = Duration::from_millis(350);
@@ -129,7 +129,7 @@ impl WorkspaceStore {
         Ok(workspace)
     }
 
-    pub fn restore_window(&self, window: &WebviewWindow) {
+    pub fn restore_window(&self, window: &WebviewWindow, recover_offscreen: bool) {
         if self.shared.restoring.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -184,6 +184,18 @@ impl WorkspaceStore {
                 let _ = window.set_size(PhysicalSize::new(width, height));
                 let _ = window.set_position(PhysicalPosition::new(x as i32, y as i32));
             }
+        } else if recover_offscreen {
+            if let Some(config) = window
+                .app_handle()
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|config| config.label == window.label())
+            {
+                let _ = window.set_size(LogicalSize::new(config.width, config.height));
+            }
+            let _ = window.center();
         }
         if saved.maximized {
             let _ = window.maximize();
