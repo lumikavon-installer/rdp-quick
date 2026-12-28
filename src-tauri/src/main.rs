@@ -356,28 +356,9 @@ fn window_visible(window: &WebviewWindow) -> bool {
         return false;
     }
     #[cfg(windows)]
-    return window_on_monitor(window);
+    return workspace::window_has_usable_area(window);
     #[cfg(not(windows))]
     true
-}
-
-#[cfg(windows)]
-fn window_on_monitor(window: &WebviewWindow) -> bool {
-    use windows_sys::Win32::{
-        Foundation::RECT,
-        Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect},
-        UI::WindowsAndMessaging::GetWindowRect,
-    };
-
-    let Ok(hwnd) = window.hwnd() else {
-        return false;
-    };
-    let mut bounds = RECT::default();
-    // A window can retain the minimized position (-32000, -32000) without being iconic.
-    unsafe {
-        GetWindowRect(hwnd.0, &mut bounds) != 0
-            && !MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL).is_null()
-    }
 }
 
 fn load(path: &Path) -> Result<Config, String> {
@@ -787,7 +768,7 @@ fn show(app: &AppHandle) -> Result<(), String> {
             let hwnd = window.hwnd().map_err(|error| error.to_string())?;
             unsafe { ShowWindow(hwnd.0, if minimized { SW_RESTORE } else { SW_SHOW }) };
         }
-        if !window_on_monitor(&window) {
+        if !workspace::window_has_usable_area(&window) {
             if let Some(state) = &state {
                 state.workspace.restore_window(&window, true);
             }

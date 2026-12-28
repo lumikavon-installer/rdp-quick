@@ -16,6 +16,8 @@ const SAVE_DELAY: Duration = Duration::from_millis(350);
 const MAX_SAVE_DELAY: Duration = Duration::from_secs(2);
 const MIN_WIDTH: f64 = 650.0;
 const MIN_HEIGHT: f64 = 480.0;
+const MIN_VISIBLE_WIDTH: i64 = 64;
+const MIN_VISIBLE_HEIGHT: i64 = 32;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,42 +150,45 @@ impl WorkspaceStore {
             .unwrap_or_else(|error| error.into_inner())
             .saved
             .clone();
-        if let (Some(placement), Ok(monitors)) = (&saved.normal_window, window.available_monitors())
-        {
-            let primary = window.primary_monitor().ok().flatten();
-            if let Some(monitor) = restore_monitor(placement, &monitors)
+        let was_maximized = recover_offscreen && window.is_maximized().unwrap_or(false);
+        if was_maximized {
+            let _ = window.unmaximize();
+        }
+        let monitors = window.available_monitors().unwrap_or_default();
+        let primary = window.primary_monitor().ok().flatten();
+        let placement_on_monitor = saved.normal_window.as_ref().and_then(|placement| {
+            restore_monitor(placement, &monitors)
                 .or(primary.as_ref())
                 .or_else(|| monitors.first())
-            {
-                let area = monitor.work_area();
-                let scale = valid_scale(monitor.scale_factor());
-                let ratio = scale / valid_scale(placement.scale);
-                let width = ((placement.width as f64 * ratio).round() as u32)
-                    .max((MIN_WIDTH * scale).ceil() as u32)
-                    .min(area.size.width.max((MIN_WIDTH * scale).ceil() as u32));
-                let height = ((placement.height as f64 * ratio).round() as u32)
-                    .max((MIN_HEIGHT * scale).ceil() as u32)
-                    .min(area.size.height.max((MIN_HEIGHT * scale).ceil() as u32));
-                let x = area.position.x as i64
-                    + ((placement.x as i64 - placement.monitor_x as i64) as f64 * ratio).round()
-                        as i64;
-                let y = area.position.y as i64
-                    + ((placement.y as i64 - placement.monitor_y as i64) as f64 * ratio).round()
-                        as i64;
-                let x = x.clamp(
-                    area.position.x as i64,
-                    (area.position.x as i64 + area.size.width as i64 - width as i64)
-                        .max(area.position.x as i64),
-                );
-                let y = y.clamp(
-                    area.position.y as i64,
-                    (area.position.y as i64 + area.size.height as i64 - height as i64)
-                        .max(area.position.y as i64),
-                );
-                let _ = window.set_position(PhysicalPosition::new(x as i32, y as i32));
-                let _ = window.set_size(PhysicalSize::new(width, height));
-                let _ = window.set_position(PhysicalPosition::new(x as i32, y as i32));
-            }
+                .map(|monitor| (placement, monitor))
+        });
+        if let Some((placement, monitor)) = placement_on_monitor {
+            let area = monitor.work_area();
+            let scale = valid_scale(monitor.scale_factor());
+            let ratio = scale / valid_scale(placement.scale);
+            let width = ((placement.width as f64 * ratio).round() as u32)
+                .max((MIN_WIDTH * scale).ceil() as u32)
+                .min(area.size.width.max((MIN_WIDTH * scale).ceil() as u32));
+            let height = ((placement.height as f64 * ratio).round() as u32)
+                .max((MIN_HEIGHT * scale).ceil() as u32)
+                .min(area.size.height.max((MIN_HEIGHT * scale).ceil() as u32));
+            let x = area.position.x as i64
+                + ((placement.x as i64 - placement.monitor_x as i64) as f64 * ratio).round() as i64;
+            let y = area.position.y as i64
+                + ((placement.y as i64 - placement.monitor_y as i64) as f64 * ratio).round() as i64;
+            let x = x.clamp(
+                area.position.x as i64,
+                (area.position.x as i64 + area.size.width as i64 - width as i64)
+                    .max(area.position.x as i64),
+            );
+            let y = y.clamp(
+                area.position.y as i64,
+                (area.position.y as i64 + area.size.height as i64 - height as i64)
+                    .max(area.position.y as i64),
+            );
+            let _ = window.set_position(PhysicalPosition::new(x as i32, y as i32));
+            let _ = window.set_size(PhysicalSize::new(width, height));
+            let _ = window.set_position(PhysicalPosition::new(x as i32, y as i32));
         } else if recover_offscreen {
             if let Some(config) = window
                 .app_handle()
@@ -197,7 +202,7 @@ impl WorkspaceStore {
             }
             let _ = window.center();
         }
-        if saved.maximized {
+        if saved.maximized || was_maximized {
             let _ = window.maximize();
         }
     }
@@ -229,14 +234,9 @@ impl WorkspaceStore {
             if inner.width == 0 || inner.height == 0 {
                 return;
             }
-            let Some(monitor) = monitors.iter().max_by_key(|monitor| {
-                overlap(position.x, position.y, outer.width, outer.height, monitor)
-            }) else {
+            let Some(monitor) = overlapping_monitor(position, outer, &monitors) else {
                 return;
             };
-            if overlap(position.x, position.y, outer.width, outer.height, monitor) < 64 * 32 {
-                return;
-            }
             let area = monitor.work_area();
             Some(WindowPlacement {
                 x: position.x,
@@ -322,13 +322,51 @@ fn valid_scale(scale: f64) -> f64 {
     }
 }
 
-fn overlap(x: i32, y: i32, width: u32, height: u32, monitor: &Monitor) -> u64 {
+#[cfg(windows)]
+pub fn window_has_usable_area(window: &WebviewWindow) -> bool {
+    let (Ok(position), Ok(size), Ok(monitors)) = (
+        window.outer_position(),
+        window.outer_size(),
+        window.available_monitors(),
+    ) else {
+        return false;
+    };
+    overlapping_monitor(position, size, &monitors).is_some()
+}
+
+fn overlapping_monitor(
+    position: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    monitors: &[Monitor],
+) -> Option<&Monitor> {
+    monitors
+        .iter()
+        .filter_map(|monitor| {
+            let overlap = visible_overlap(position, size, monitor);
+            (overlap > 0).then_some((overlap, monitor))
+        })
+        .max_by_key(|(overlap, _)| *overlap)
+        .map(|(_, monitor)| monitor)
+}
+
+fn visible_overlap(
+    position: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    monitor: &Monitor,
+) -> u64 {
     let area = monitor.work_area();
-    let left = (x as i64).max(area.position.x as i64);
-    let top = (y as i64).max(area.position.y as i64);
-    let right = (x as i64 + width as i64).min(area.position.x as i64 + area.size.width as i64);
-    let bottom = (y as i64 + height as i64).min(area.position.y as i64 + area.size.height as i64);
-    (right - left).max(0) as u64 * (bottom - top).max(0) as u64
+    let x = position.x as i64;
+    let y = position.y as i64;
+    let left = x.max(area.position.x as i64);
+    let top = y.max(area.position.y as i64);
+    let right = (x + size.width as i64).min(area.position.x as i64 + area.size.width as i64);
+    let bottom = (y + size.height as i64).min(area.position.y as i64 + area.size.height as i64);
+    let width = right - left;
+    let height = bottom - top;
+    if width < MIN_VISIBLE_WIDTH || height < MIN_VISIBLE_HEIGHT {
+        return 0;
+    }
+    width as u64 * height as u64
 }
 
 fn restore_monitor<'a>(
@@ -344,26 +382,11 @@ fn restore_monitor<'a>(
                 .is_some_and(|name| monitor.name() == Some(name))
         })
         .or_else(|| {
-            monitors
-                .iter()
-                .max_by_key(|monitor| {
-                    overlap(
-                        placement.x,
-                        placement.y,
-                        placement.width,
-                        placement.height,
-                        monitor,
-                    )
-                })
-                .filter(|monitor| {
-                    overlap(
-                        placement.x,
-                        placement.y,
-                        placement.width,
-                        placement.height,
-                        monitor,
-                    ) > 0
-                })
+            overlapping_monitor(
+                PhysicalPosition::new(placement.x, placement.y),
+                PhysicalSize::new(placement.width, placement.height),
+                monitors,
+            )
         })
 }
 
